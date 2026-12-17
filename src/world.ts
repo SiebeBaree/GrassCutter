@@ -1,393 +1,256 @@
 import {
   BackSide,
-  BufferGeometry,
+  DoubleSide,
   Color,
-  ConeGeometry,
   CubeCamera,
-  CylinderGeometry,
   DirectionalLight,
-  DodecahedronGeometry,
+  DepthTexture,
+  LessEqualCompare,
+  LinearFilter,
+  MeshDepthMaterial,
+  MeshStandardMaterial,
+  OrthographicCamera,
+  RedFormat,
+  UnsignedShortType,
+  type Group,
   Fog,
   HalfFloatType,
-  IcosahedronGeometry,
-  InstancedMesh,
-  LinearFilter,
-  Matrix4,
   Mesh,
-  MeshStandardMaterial,
-  PlaneGeometry,
+  PCFShadowMap,
   PMREMGenerator,
-  Quaternion,
   Scene,
   ShaderMaterial,
   SphereGeometry,
   SRGBColorSpace,
-  UniformsLib,
-  UniformsUtils,
   Vector3,
   WebGLCubeRenderTarget,
-  type Texture,
-  type Vector2,
+  type Camera,
   type WebGLRenderer,
+  WebGLRenderTarget,
 } from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { MEADOW_RADIUS, mulberry32 } from './field'
-import { FOG_COLOR, FOG_FAR, FOG_NEAR, lightUniforms, setDaylight, SUN_COLOR, SUN_DIR, SUN_INTENSITY } from './light'
+import type { Assets } from './assets'
+import { createScenery } from './countryside'
+import { createGround, createTurf, yardDetails, type GroundUniforms } from './terrain'
+import { DAY_SECONDS, NIGHT_SECONDS, FOG_COLOR, lightUniforms, setDaylight, SUN_DIR } from './light'
 
-const noiseGlsl = /* glsl */ `
-  float hash(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-  }
-  float noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
-  }
-  float fbm(vec2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 5; i++) {
-      v += a * noise(p);
-      p = p * 2.03 + 17.0;
-      a *= 0.5;
-    }
-    return v;
-  }
-`
-
-/**
- * Renders the daytime sky with clouds into a cube map once. Drawing the sky each frame is then one
- * texture lookup per pixel instead of ten octaves of noise.
- */
-function bakeDaySky(renderer: WebGLRenderer) {
-  const material = new ShaderMaterial({
-    uniforms: { uSunDir: lightUniforms.uSunDir },
-    vertexShader: /* glsl */ `
-      varying vec3 vDir;
-      void main() {
-        vDir = position;
-        gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uSunDir;
-      varying vec3 vDir;
-      ${noiseGlsl}
-      void main() {
-        vec3 d = normalize(vDir);
-        float h = max(d.y, 0.0);
-        vec3 col = mix(vec3(0.5, 0.64, 0.82), vec3(0.09, 0.25, 0.66), pow(h, 0.55));
-        float s = max(dot(d, uSunDir), 0.0);
-        col += vec3(1.0, 0.8, 0.55) * (pow(s, 6.0) * 0.22 + pow(s, 80.0) * 0.7);
-
-        if (d.y > 0.0) {
-          vec2 uv = d.xz / (d.y + 0.1) * 1.1;
-          float c = fbm(uv);
-          c = smoothstep(0.52, 0.8, c) * smoothstep(0.02, 0.35, d.y);
-          float lit = 0.85 + 0.35 * smoothstep(0.5, 0.75, fbm(uv + uSunDir.xz * 0.15));
-          vec3 cloud = vec3(1.0, 0.97, 0.93) * lit * (1.1 + 0.6 * pow(s, 4.0));
-          col = mix(col, cloud, c * 0.92);
-        }
-        col += vec3(1.0, 0.95, 0.85) * smoothstep(0.99975, 0.9999, s) * 30.0;
-        gl_FragColor = vec4(col, 1.0);
-      }
-    `,
-    side: BackSide,
-    depthWrite: false,
-  })
-  const scene = new Scene()
-  const sphere = new Mesh(new SphereGeometry(10, 64, 32), material)
-  scene.add(sphere)
-  const target = new WebGLCubeRenderTarget(512, { type: HalfFloatType, generateMipmaps: false, minFilter: LinearFilter })
-  new CubeCamera(1, 100, target).update(renderer, scene)
-  sphere.geometry.dispose()
-  material.dispose()
-  return target.texture
-}
-
-/** The visible sky: the baked day sky, faded into a moonlit, starry night by uDaylight. */
-function createSky(daySky: Texture) {
+/** The photographs contain only the upper hemisphere. Their sun is centred horizontally.
+ * Remap elevation above and below it separately so the two suns and horizons always coincide. */
+function createSky(assets: Assets) {
   const material = new ShaderMaterial({
     uniforms: {
-      uDaySky: { value: daySky },
-      uDaylight: { value: 1 },
+      ...lightUniforms,
+      uMeadow: { value: assets.lawn },
+      uRidge: { value: assets.ridge },
+      uMorning: { value: assets.day },
+      uSunset: { value: assets.dusk },
       uFogColor: { value: new Color() },
-      uMoonDir: { value: SUN_DIR },
+      uProbe: { value: false },
+      uDrift: { value: 0 },
     },
     vertexShader: /* glsl */ `
       varying vec3 vDir;
       void main() {
         vDir = position;
-        vec4 p = projectionMatrix * viewMatrix * vec4(position + cameraPosition, 1.0);
+        vec4 p = projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0);
         gl_Position = p.xyww;
       }
     `,
     fragmentShader: /* glsl */ `
-      uniform samplerCube uDaySky;
-      uniform float uDaylight;
-      uniform vec3 uFogColor;
-      uniform vec3 uMoonDir;
+      uniform bool uProbe;
+      uniform sampler2D uMorning, uSunset, uRidge, uMeadow;
+      uniform float uDaylight, uEvening, uDrift;
+      uniform vec3 uSolarDir, uMoonDir, uFogColor, uGroundColor;
       varying vec3 vDir;
 
-      float hash3(vec3 p) {
-        p = fract(p * 0.3183099 + 0.1);
-        p *= 17.0;
+      float altitude(float h, float sun, float source) {
+        return h < sun ? h * source / sun : source + (h - sun) * (1.0 - source) / (1.0 - sun);
+      }
+      float hash(vec3 p) {
+        p = fract(p * 0.3183099 + 0.1) * 17.0;
         return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
       }
-
+      vec3 daylight(vec3 d, float s) {
+        float sunH = asin(uSolarDir.y) * 0.63662;
+        // Drift on a horizontal cloud layer. Leave the sun and the ridge in place.
+        float drift = uDrift * max(0.0,d.y) * (1.0-smoothstep(0.89,0.99,s));
+        vec3 cloud = normalize(d - vec3(drift,0.0,drift*0.4));
+        float cloudH = asin(clamp(cloud.y, 0.0, 1.0)) * 0.63662;
+        float u = 0.5 + atan(cloud.x * uSolarDir.z - cloud.z * uSolarDir.x, dot(cloud.xz,uSolarDir.xz)) * 0.159155;
+        vec3 a = uEvening == 1.0 ? vec3(0.0) : textureLod(uMorning, vec2(u, altitude(cloudH, sunH, 0.5322)),0.0).rgb;
+        vec3 b = uEvening == 0.0 ? vec3(0.0) : textureLod(uSunset, vec2(u, altitude(cloudH, sunH, 0.0684)),0.0).rgb;
+        vec3 col = mix(a*a * vec3(2.74,3.29,3.65), b*b * vec3(3.13,1.65,0.77), uEvening);
+        col += mix(vec3(1.0), vec3(1.0,0.51,0.17),uEvening) * (pow(s,220.0)*1.02 + 30.0*smoothstep(0.99994,0.99999,s));
+        return col;
+      }
+      vec3 nightSky(vec3 d) {
+        float h = asin(clamp(d.y, 0.0, 1.0)) * 0.63662;
+        vec3 night = mix(vec3(0.022,0.039,0.081),vec3(0.002,0.006,0.021),sqrt(h));
+        vec3 grid = d*235.0;
+        night += smoothstep(0.986,1.0,hash(floor(grid))) * (1.0-smoothstep(0.0,0.32,length(fract(grid)-0.5))) * smoothstep(0.0,0.18,h);
+        float moon = max(dot(d,uMoonDir),0.0);
+        night += vec3(0.78,0.86,1.0) * (smoothstep(0.99977,0.99984,moon)*2.1 + pow(moon,470.0)*0.34);
+        return night;
+      }
       void main() {
         vec3 d = normalize(vDir);
-        vec3 col = textureCube(uDaySky, d).rgb;
-        if (uDaylight < 1.0) {
-          float h = max(d.y, 0.0);
-          vec3 night = mix(vec3(0.03, 0.04, 0.09), vec3(0.004, 0.007, 0.02), pow(h, 0.5));
-          // Stars: one candidate per cell of a grid on the sky, most of them dark.
-          vec3 cell = floor(d * 220.0);
-          float star = hash3(cell);
-          vec3 offset = d * 220.0 - cell - 0.5;
-          float twinkle = 0.7 + 0.3 * hash3(cell + 7.0);
-          night += vec3(0.9, 0.95, 1.0) * smoothstep(0.985, 1.0, star) * smoothstep(0.3, 0.0, length(offset)) * twinkle * 2.5 * smoothstep(0.0, 0.25, d.y);
-          // The moon hangs where the sun was, so the moonlight comes from it.
-          float moon = dot(d, uMoonDir);
-          night += vec3(0.85, 0.9, 1.0) * (smoothstep(0.99955, 0.9997, moon) * 2.0 + pow(max(moon, 0.0), 400.0) * 0.25);
-          col = mix(night, col, uDaylight);
+        float s = max(dot(d, uSolarDir), 0.0);
+        // Only twilight needs both skies.
+        vec3 col = uDaylight == 0.0 ? vec3(0.0) : daylight(d, s);
+        if (uDaylight != 1.0) col = mix(nightSky(d), col, uDaylight * uDaylight);
+        // Above this elevation the panorama clamps to its transparent top row.
+        if (d.y < 0.37) {
+          float azimuth = atan(d.x,-d.z)*0.159155;
+          vec4 mountains = textureLod(uRidge,vec2(0.418+azimuth,0.12346+asin(d.y)*2.34),0.0);
+          vec3 sunMist = vec3(0.93,0.49,0.19)*(0.122+0.48*pow(s,9.0));
+          vec3 distant = mountains.rgb*mountains.rgb*vec3(0.82,1.00,1.08);
+          distant = mix(distant + vec3(0.052,0.078,0.104),distant*vec3(0.80,0.45,0.24)+sunMist,uEvening);
+          col = mix(col, mix(vec3(0.006,0.011,0.023),distant,uDaylight*uDaylight),mountains.a);
         }
-        gl_FragColor = vec4(col, 1.0);
+        if (uProbe && d.y < 0.0) {
+          vec3 turf = textureLod(uMeadow,d.xz/max(-d.y,0.018),2.0).rgb;
+          vec3 bounce = uGroundColor*mix(vec3(0.42),turf,0.72)*vec3(2.61,3.54,2.07);
+          col = mix(bounce,col,smoothstep(-0.027,0.0,d.y));
+        }
+        gl_FragColor = vec4(col,1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
-        gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, 1.0 - smoothstep(-0.02, 0.2, d.y));
+        if (!uProbe) {
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, (1.0 - smoothstep(-0.014,0.055,d.y)) * 0.65);
+          gl_FragColor.rgb += (hash(vec3(gl_FragCoord.xy,1.0))-0.5)/160.0;
+        }
       }
     `,
     side: BackSide,
     depthWrite: false,
   })
-  const sky = new Mesh(new SphereGeometry(900, 48, 24), material)
+  const sky = new Mesh(new SphereGeometry(10, 48, 24), material)
   sky.frustumCulled = false
-  sky.renderOrder = -1
+  // Draw behind the opaque landscape so hidden sky pixels fail the depth test.
+  sky.renderOrder = 20
   return sky
 }
 
-type GroundUniforms = {
-  uDensity: { value: Texture }
-  uDensityRect: { value: Vector2 }
-  uNoise: { value: Texture }
-  uTime: { value: number }
-}
-
-function createGround(shared: GroundUniforms, edgeScale: number) {
-  const geometry = new PlaneGeometry(1400, 1400, 280, 280)
-  geometry.rotateX(-Math.PI / 2)
-  const material = new ShaderMaterial({
-    uniforms: { ...UniformsUtils.clone(UniformsLib.fog), ...lightUniforms, ...shared },
-    vertexShader: /* glsl */ `
-      varying vec3 vWorldPos;
-      #include <fog_pars_vertex>
-      // Flat play area, rolling hills from 165 m out.
-      float hillHeight(vec2 p) {
-        float r = length(p);
-        float a = atan(p.y, p.x);
-        float n = 0.55 + 0.25 * sin(a * 3.0 + 0.7) + 0.15 * sin(a * 7.0 + 2.1) + 0.08 * sin(a * 13.0 + 4.2);
-        return smoothstep(165.0, 380.0, r) * n * 60.0;
-      }
-      void main() {
-        vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
-        p.y += hillHeight(p.xz);
-        vWorldPos = p;
-        vec4 mvPosition = viewMatrix * vec4(p, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
-        #include <fog_vertex>
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uSunDir;
-      uniform vec3 uSunColor;
-      uniform vec3 uSkyColor;
-      uniform sampler2D uDensity;
-      uniform vec2 uDensityRect;
-      uniform sampler2D uNoise;
-      uniform float uTime;
-      varying vec3 vWorldPos;
-      #include <fog_pars_fragment>
-
-      float meadowEdge(float a) {
-        return ${(MEADOW_RADIUS * edgeScale).toFixed(3)} * (1.0 + 0.07 * sin(3.0 * a + 1.1) + 0.05 * sin(5.0 * a + 2.3) + 0.025 * sin(11.0 * a + 0.4) + 0.012 * sin(23.0 * a + 2.9));
-      }
-
-      void main() {
-        vec2 p = vWorldPos.xz;
-        vec3 N = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));
-        if (N.y < 0.0) N = -N;
-        float dist = length(cameraPosition - vWorldPos);
-        float detailFade = 1.0 - smoothstep(8.0, 60.0, dist);
-
-        float large = texture2D(uNoise, p * 0.004).g;
-        float medium = texture2D(uNoise, p * 0.05).b;
-        float fine = texture2D(uNoise, p * 0.45).a;
-        float detail = medium * 0.6 + fine * 0.4;
-
-        // Short lawn around the meadow.
-        vec3 albedo = mix(vec3(0.05, 0.12, 0.02), vec3(0.12, 0.2, 0.035), large);
-        albedo *= 1.0 + (detail - 0.5) * 0.5 * detailFade;
-        float dirt = smoothstep(0.66, 0.78, texture2D(uNoise, p * 0.012 + 0.37).b);
-        albedo = mix(albedo, vec3(0.13, 0.09, 0.05) * (0.85 + 0.3 * detail), dirt * 0.5);
-
-        // Inside the meadow: dark soil under standing grass, fresh-cut stubble where it's gone.
-        vec4 dens = texture2D(uDensity, (p + uDensityRect.x) * uDensityRect.y);
-        float density = dens.r;
-        float meadow = 1.0 - smoothstep(-0.8, 0.8, length(p) - meadowEdge(atan(p.y, p.x)));
-        vec3 soil = vec3(0.075, 0.058, 0.032) * (0.8 + 0.4 * detail);
-        // Far away the grass is drawn sparser, so the ground beneath takes on its colour.
-        soil = mix(soil, vec3(0.06, 0.12, 0.022), smoothstep(20.0, 60.0, dist));
-        vec3 stubble = mix(vec3(0.11, 0.19, 0.04), vec3(0.21, 0.25, 0.075), fine * 0.5 + medium * 0.3 + large * 0.4);
-        // Fine grain of short grass up close.
-        float grain = texture2D(uNoise, p * 2.3).a * 0.6 + texture2D(uNoise, p * 5.1).b * 0.4;
-        stubble *= 1.0 + (grain - 0.5) * 0.45 * detailFade;
-        // Mowing stripes: grass laid down away from you looks lighter.
-        vec2 mowed = dens.gb * 2.0 - 1.0;
-        float mowedLength = length(mowed);
-        if (mowedLength > 0.2) {
-          vec2 toView = normalize(p - cameraPosition.xz);
-          stubble *= 1.0 + 0.22 * dot(mowed / mowedLength, toView);
-        }
-        albedo = mix(albedo, mix(stubble, soil, density), meadow);
-
-        float shade = mix(1.0, 0.18, density);
-        float clouds = mix(1.0, 0.55, smoothstep(0.52, 0.74, texture2D(uNoise, p * 0.0035 + uTime * vec2(0.0021, 0.0008)).r));
-        float diffuse = max(dot(N, uSunDir), 0.0);
-        vec3 color = albedo * (uSkyColor * mix(1.0, 0.45, density) + uSunColor * diffuse * shade * clouds);
-        gl_FragColor = vec4(color, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-        #include <fog_fragment>
-      }
-    `,
-    fog: true,
+/** A second, coarse shadow map only needs the static scenery. Keep moving objects
+ * and grass out of the cache so their shadows cannot persist after they leave. */
+function sceneryShadow(renderer: WebGLRenderer, woods: Group, size: number) {
+  const view = new OrthographicCamera(-180, 180, 180, -180, 1, 430)
+  const depth = new DepthTexture(size, size, UnsignedShortType)
+  depth.compareFunction = LessEqualCompare
+  depth.minFilter = depth.magFilter = LinearFilter
+  const target = new WebGLRenderTarget(size, size, { format: RedFormat, depthTexture: depth })
+  lightUniforms.uSceneryDepth.value = depth
+  const casters = new Scene()
+  const opaque = new MeshDepthMaterial({ colorWrite: false })
+  woods.updateMatrixWorld()
+  woods.traverse((part) => {
+    if (!(part instanceof Mesh) || !part.castShadow || !(part.material instanceof MeshStandardMaterial)) return
+    const copy = part.clone(false)
+    copy.matrixAutoUpdate = false
+    copy.matrix.copy(part.matrixWorld)
+    const { map, alphaTest } = part.material
+    copy.material = alphaTest ? new MeshDepthMaterial({ colorWrite: false, map, alphaTest, side: DoubleSide }) : opaque
+    casters.add(copy)
   })
-  const ground = new Mesh(geometry, material)
-  ground.matrixAutoUpdate = false
-  return ground
-}
-
-/** Ring of low-poly trees and a few rocks around the meadow. */
-function createScenery() {
-  const rand = mulberry32(0x7ee5)
-  const pines: Matrix4[] = []
-  const broadleaves: Matrix4[] = []
-  const trunks: Matrix4[] = []
-  const q = new Quaternion()
-  const up = new Vector3(0, 1, 0)
-
-  for (let i = 0; i < 520; i++) {
-    const angle = rand() * Math.PI * 2
-    const r = 142 + rand() * rand() * 110
-    const x = Math.cos(angle) * r
-    const z = Math.sin(angle) * r
-    const scale = 0.9 + rand() * 0.9
-    q.setFromAxisAngle(up, rand() * Math.PI * 2)
-    const trunkHeight = (rand() < 0.55 ? 2.0 : 3.0) * scale
-    const isPine = rand() < 0.55
-    trunks.push(new Matrix4().compose(new Vector3(x, 0, z), q, new Vector3(scale, trunkHeight, scale)))
-    const crown = new Matrix4().compose(new Vector3(x, trunkHeight * 0.85, z), q, new Vector3(scale, scale, scale))
-    ;(isPine ? pines : broadleaves).push(crown)
+  const last = new Vector3()
+  return () => {
+    // A small angular step saves redraws during the slow part of sunset.
+    if (last.distanceToSquared(SUN_DIR) < 0.002 ** 2) return
+    last.copy(SUN_DIR)
+    view.top = 180 * SUN_DIR.y + 38
+    view.bottom = -view.top
+    view.updateProjectionMatrix()
+    view.position.copy(SUN_DIR).multiplyScalar(215)
+    view.lookAt(0, 0, 0)
+    const previous = renderer.getRenderTarget()
+    renderer.setRenderTarget(target)
+    renderer.clearDepth()
+    renderer.render(casters, view)
+    renderer.setRenderTarget(previous)
+    lightUniforms.uSceneryProjection.value.multiplyMatrices(view.projectionMatrix, view.matrixWorldInverse)
   }
-
-  const pineGeometry = mergeGeometries([
-    new ConeGeometry(2.2, 3.6, 7).translate(0, 1.8, 0),
-    new ConeGeometry(1.75, 3.2, 7).translate(0, 3.7, 0),
-    new ConeGeometry(1.2, 2.8, 7).translate(0, 5.5, 0),
-  ])
-  const broadleafGeometry = new IcosahedronGeometry(2.6, 1)
-  displace(broadleafGeometry, 0.45, 0x51)
-  broadleafGeometry.translate(0, 2.2, 0)
-  const trunkGeometry = new CylinderGeometry(0.16, 0.24, 1, 6).translate(0, 0.5, 0)
-
-  const meshes = [
-    instanced(pineGeometry, new MeshStandardMaterial({ color: '#2f5a2c', flatShading: true, roughness: 0.9 }), pines, rand, 0.15),
-    instanced(broadleafGeometry, new MeshStandardMaterial({ color: '#4a7a2a', flatShading: true, roughness: 0.85 }), broadleaves, rand, 0.2),
-    instanced(trunkGeometry, new MeshStandardMaterial({ color: '#5a4030', flatShading: true, roughness: 1 }), trunks, rand, 0.1),
-  ]
-
-  const rocks: Matrix4[] = []
-  for (let i = 0; i < 70; i++) {
-    const angle = rand() * Math.PI * 2
-    const r = 133 + rand() * 18
-    const s = 0.25 + rand() * rand() * 1.1
-    q.setFromAxisAngle(new Vector3(rand(), rand(), rand()).normalize(), rand() * Math.PI)
-    rocks.push(new Matrix4().compose(new Vector3(Math.cos(angle) * r, s * 0.25, Math.sin(angle) * r), q, new Vector3(s * 1.3, s * 0.7, s)))
-  }
-  const rockGeometry = new DodecahedronGeometry(1, 1)
-  displace(rockGeometry, 0.25, 0x77)
-  meshes.push(instanced(rockGeometry, new MeshStandardMaterial({ color: '#8d8a82', flatShading: true, roughness: 0.95 }), rocks, rand, 0.15))
-  return meshes
 }
 
-/** Pushes vertices in or out by a hash of their position, so shared corners move together. */
-function displace(geometry: BufferGeometry, amount: number, seed: number) {
-  const pos = geometry.getAttribute('position')
-  const v = new Vector3()
-  for (let i = 0; i < pos.count; i++) {
-    v.fromBufferAttribute(pos, i)
-    const h = Math.sin(v.x * 12.9898 + v.y * 78.233 + v.z * 37.719 + seed) * 43758.5453
-    v.multiplyScalar(1 + (h - Math.floor(h) - 0.5) * amount)
-    pos.setXYZ(i, v.x, v.y, v.z)
-  }
-  geometry.computeVertexNormals()
-}
-
-function instanced(geometry: BufferGeometry, material: MeshStandardMaterial, matrices: Matrix4[], rand: () => number, variance: number) {
-  const mesh = new InstancedMesh(geometry, material, matrices.length)
-  const color = new Color()
-  matrices.forEach((m, i) => {
-    mesh.setMatrixAt(i, m)
-    const k = 1 - variance + rand() * variance * 2
-    mesh.setColorAt(i, color.setRGB(k, k, k * (0.9 + rand() * 0.2)))
-  })
-  mesh.computeBoundingSphere()
-  mesh.matrixAutoUpdate = false
-  return mesh
-}
-
-/** Sky, ground, scenery and lights. Returns the scene plus a way to fade between day and night. */
-export function createWorld(renderer: WebGLRenderer, grassUniforms: GroundUniforms, edgeScale: number) {
+export function createWorld(renderer: WebGLRenderer, shared: GroundUniforms, assets: Assets, hdr: boolean) {
   const scene = new Scene()
-  const fog = new Fog(FOG_COLOR.clone(), FOG_NEAR, FOG_FAR)
+  scene.matrixAutoUpdate = false
+  const turf = createTurf(shared)
+  const fog = new Fog(FOG_COLOR.clone(), 8, 491)
   scene.fog = fog
+  const sky = createSky(assets)
+  const sun = new DirectionalLight(0xffffff, Math.PI)
+  const scenery = createScenery(assets, shared.uTime, sun.shadow.getFrustum())
+  scene.add(sky, createGround(shared, assets, scenery.map), turf.mesh, ...yardDetails(assets), scenery.woods)
 
-  const daySky = bakeDaySky(renderer)
-  const sky = createSky(daySky)
-  scene.add(sky)
+  renderer.shadowMap.enabled = true
+  renderer.shadowMap.type = PCFShadowMap
+  const resolution = matchMedia('(pointer: coarse)').matches ? 1024 : 2048
+  const updateSceneryShadow = sceneryShadow(renderer, scenery.woods, resolution)
+  sun.shadow.mapSize.set(resolution, resolution)
+  Object.assign(sun.shadow.camera, { left: -15, right: 15, top: 15, bottom: -15, near: 0.5, far: 105 })
+  sun.shadow.camera.updateProjectionMatrix()
+  sun.shadow.normalBias = 0.018
+  sun.shadow.bias = -0.00016
+  sun.shadow.radius = 1.4
+  sun.castShadow = true
+  scene.add(sun, sun.target)
 
-  // Image-based lighting for the standard materials, from the same sky.
+  const right = new Vector3()
+  const up = new Vector3()
+  const texel = (sun.shadow.camera.right - sun.shadow.camera.left) / resolution
   const pmrem = new PMREMGenerator(renderer)
-  scene.environment = pmrem.fromCubemap(daySky).texture
-  pmrem.dispose()
-
-  const sun = new DirectionalLight(SUN_COLOR, SUN_INTENSITY * Math.PI * 0.75)
-  sun.position.copy(SUN_DIR).multiplyScalar(50)
-  scene.add(sun)
-
-  scene.add(createGround(grassUniforms, edgeScale))
-  for (const mesh of createScenery()) scene.add(mesh)
-
-  const moon = new Color(0.45, 0.55, 0.9)
-  const skyUniforms = sky.material.uniforms
-  const setDay = (day: number) => {
-    setDaylight(day)
-    fog.color.copy(FOG_COLOR)
-    FOG_COLOR.getRGB(skyUniforms.uFogColor.value, SRGBColorSpace)
-    skyUniforms.uDaylight.value = day
-    sun.color.lerpColors(moon, SUN_COLOR, day)
-    sun.intensity = SUN_INTENSITY * Math.PI * 0.75 * (0.08 + 0.92 * day)
-    scene.environmentIntensity = 0.04 + 0.51 * day
-  }
-  setDay(1)
+  const probe = new CubeCamera(0.1, 480, new WebGLCubeRenderTarget(128, { type: HalfFloatType }))
+  const reflection = new Scene()
+  // The same treeline breaks up the reflected sky in chrome and enamel.
+  reflection.fog = fog
+  reflection.add(sky.clone(), scenery.slopes.clone())
+  let env: WebGLRenderTarget | null = null
+  let lastSun = -1
+  let lastDay = -1
 
   return {
     scene,
-    /** 1 is full day, 0 is night. */
-    setDaylight: setDay,
+    sun,
+    update(day: number, clock: number, camera: Camera) {
+      const eye = camera.position
+      turf.update(camera)
+      setDaylight(day, clock)
+      // Reset the panorama offset in the dark, before dawn.
+      const cycle = DAY_SECONDS + NIGHT_SECONDS
+      sky.material.uniforms.uDrift.value = (((clock + NIGHT_SECONDS / 2) % cycle) - NIGHT_SECONDS / 2) * 0.00063
+      scenery.update(eye)
+      updateSceneryShadow()
+      const { uDaylight, uEvening, uSunColor } = lightUniforms
+      // Open the exposure as light falls, keeping the mower and cut edge visible after dark.
+      renderer.toneMappingExposure = 1 + 0.87 * (1 - uDaylight.value) ** 2
+      fog.color.copy(FOG_COLOR)
+      fog.far = (hdr ? 1370 : 588) - uEvening.value * uDaylight.value * 90
+      FOG_COLOR.getRGB(sky.material.uniforms.uFogColor.value, hdr ? undefined : SRGBColorSpace)
+      scene.environmentIntensity = 0.94 + 0.24 * uEvening.value * uDaylight.value + 0.41 * (1 - uDaylight.value)
+      sun.color.copy(uSunColor.value)
+      // Project onto the light's texel grid so shadows stay put when the camera moves.
+      right.set(SUN_DIR.z, 0, -SUN_DIR.x).normalize()
+      up.crossVectors(SUN_DIR, right)
+      const target = sun.target.position.set(eye.x, 0, eye.z)
+      for (const axis of [right, up]) {
+        const d = target.dot(axis)
+        target.addScaledVector(axis, Math.round(d / texel) * texel - d)
+      }
+      sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 55)
+      // Reuse both targets. The probe only changes during twilight, never while walking.
+      if (
+        Math.abs(uEvening.value - lastSun) > 0.04 ||
+        Math.abs(uDaylight.value - lastDay) > 0.06 ||
+        (day === 1 && lastDay !== 1) ||
+        (uDaylight.value === 0 && lastDay !== 0)
+      ) {
+        sky.material.uniforms.uProbe.value = true
+        probe.update(renderer, reflection)
+        sky.material.uniforms.uProbe.value = false
+        env = pmrem.fromCubemap(probe.renderTarget.texture, env)
+        scene.environment = env.texture
+        lastSun = uEvening.value
+        lastDay = uDaylight.value
+      }
+    },
   }
 }

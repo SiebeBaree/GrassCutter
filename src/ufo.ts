@@ -6,11 +6,14 @@ import {
   LatheGeometry,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
+  PointLight,
+  TorusGeometry,
   SphereGeometry,
   Vector2,
   Vector3,
 } from 'three'
+import { finish } from './finishes'
+import { bake } from './bake'
 import { inMeadow, type Field, type Vec2 } from './field'
 import type { Driver } from './mower'
 import { UFO_GRASS } from './tools'
@@ -29,7 +32,7 @@ const LEAVE = 5
 const BEAM_LANDS = 1
 const LIGHTS = 12
 
-const hull = new MeshStandardMaterial({ color: '#9aa3ad', metalness: 0.95, roughness: 0.22 })
+const hull = finish('#9aa3ad', 0.95, 0.25)
 // Its glowing belly and lights shine through the night haze.
 const belly = new MeshBasicMaterial({ color: '#46e0b4', fog: false })
 const dome = new MeshBasicMaterial({ color: '#8ff7d4', transparent: true, opacity: 0.85, fog: false })
@@ -55,6 +58,27 @@ function buildSaucer() {
   cockpit.scale.y = 0.75
   saucer.add(cockpit)
 
+  const plates = new Group()
+  const gasket = finish('#263034', 0.72, 0.55)
+  for (const [r, y] of [
+    [2.28, -0.73],
+    [3.16, -0.53],
+    [4.29, -0.28],
+    [5.16, 0],
+    [2.43, 0.7],
+  ]) {
+    const seam = new Mesh(new TorusGeometry(r, 0.043, 6, 72), gasket)
+    seam.rotation.x = Math.PI / 2
+    seam.position.y = y
+    plates.add(seam)
+  }
+  for (let n = 0; n < 48; n++) {
+    const a = (n * Math.PI) / 24
+    const port = new Mesh(new CylinderGeometry(0.102, 0.089, 0.085, 10), n % 3 ? gasket : belly)
+    port.position.set(3.43 * Math.sin(a), -0.469, 3.43 * Math.cos(a))
+    plates.add(port)
+  }
+  saucer.add(bake(plates))
   const lights = Array.from({ length: LIGHTS }, (_, k) => {
     const light = new Mesh(new SphereGeometry(0.28, 10, 6), new MeshBasicMaterial({ color: '#ffd166', fog: false }))
     const a = (k / LIGHTS) * Math.PI * 2
@@ -95,6 +119,7 @@ export type Sighting = {
 export function createUfo(field: Field, random = Math.random) {
   const { saucer, lights, beam } = buildSaucer()
   const group = new Group()
+  const glow = new PointLight('#c18aff', 0, 5)
   group.add(saucer, beam)
   group.visible = false
 
@@ -129,12 +154,19 @@ export function createUfo(field: Field, random = Math.random) {
   function begin(time: number, viewer: Driver) {
     const heading = random() * Math.PI * 2
     const spot = hoverSpot(viewer)
-    visit = { start: time, centre: new Vector3(spot.x, 26 + random() * 8, spot.z), dir: { x: Math.cos(heading), z: Math.sin(heading) }, beamed: false, zapped: false }
+    visit = {
+      start: time,
+      centre: new Vector3(spot.x, 26 + random() * 8, spot.z),
+      dir: { x: Math.cos(heading), z: Math.sin(heading) },
+      beamed: false,
+      zapped: false,
+    }
     group.visible = true
   }
 
   return {
     group,
+    glow,
     /** Sends one over right now. For the console. */
     summon(time: number, viewer: Driver) {
       begin(time, viewer)
@@ -159,6 +191,7 @@ export function createUfo(field: Field, random = Math.random) {
       const t = time - visit.start
       if (t > ARRIVE + HOVER + LEAVE) {
         visit = null
+        glow.intensity = 0
         group.visible = false
         return null
       }
@@ -175,6 +208,8 @@ export function createUfo(field: Field, random = Math.random) {
       const down = Math.max(0, Math.min(1, (t - ARRIVE) / BEAM_LANDS))
       const up = Math.max(0, Math.min(1, (ARRIVE + HOVER - t) / 0.6))
       const reach = Math.min(down, up)
+      glow.position.set(saucer.position.x, 2.45, saucer.position.z)
+      glow.intensity = 12 * reach ** 8
       beamMaterial.opacity = 0.22 * reach
       beam.visible = reach > 0
       const width = UFO_GRASS.radius * 1.3

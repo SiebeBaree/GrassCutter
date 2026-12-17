@@ -31,6 +31,14 @@ export const PARKED = 1e4
 
 /** Rows of vertices along a near blade. Picking walks the same rows the shader draws. */
 export const BLADE_SEGMENTS = 7
+export const SIDE_SEGMENTS = 4
+/** One cut and one save bit per tuft, regardless of which leaf the player aims at. */
+export const TUFT_LEAVES = 5
+/** Upper end of the tint distribution grows a flowering stalk. */
+export const SEED_STALK = 0.81
+export const BLOOM_STALK = 0.961
+/** Keep even wind-blown alien leaves inside the picking grid, with room for their root offsets. */
+export const MAX_LEAN = 2.1
 
 const SEED = 0x9a56
 
@@ -87,11 +95,7 @@ function cellRandom(cell: number, k: number) {
 export function meadowEdge(angle: number) {
   return (
     MEADOW_RADIUS *
-    (1 +
-      0.07 * Math.sin(3 * angle + 1.1) +
-      0.05 * Math.sin(5 * angle + 2.3) +
-      0.025 * Math.sin(11 * angle + 0.4) +
-      0.012 * Math.sin(23 * angle + 2.9))
+    (1 + 0.07 * Math.sin(3 * angle + 1.1) + 0.05 * Math.sin(5 * angle + 2.3) + 0.025 * Math.sin(11 * angle + 0.4) + 0.012 * Math.sin(23 * angle + 2.9))
   )
 }
 
@@ -155,10 +159,19 @@ export function createField(): Field {
       field.x[i] = x
       field.z[i] = z
       field.yaw[i] = cellRandom(c, 3) * Math.PI * 2
-      field.height[i] = 1.02 + cellRandom(c, 4) * 0.42 + heightSwell(x, z)
+      const swell = heightSwell(x, z)
+      const height = 1.02 + cellRandom(c, 4) * 0.42 + swell
       field.width[i] = 0.05 + cellRandom(c, 5) * 0.035
-      field.bend[i] = 0.06 + cellRandom(c, 6) ** 2 * 0.3
-      field.tint[i] = cellRandom(c, 7)
+      const tint = cellRandom(c, 7)
+      const bend = cellRandom(c, 6)
+      // Broad, bending leaves grow in low drifts among stiffer upright stems. Only
+      // appearance varies: the cell, saved bit and root of each plant stay fixed.
+      const flowering = smoothstep(0.7, SEED_STALK, tint)
+      const soft = smoothstep(0.19, 0.32, tint) * (1 - flowering)
+      const drift = Math.sin(x * 0.89 + z * 0.29 + swell * 17) * Math.sin(z * 0.73 - x * 0.41)
+      field.height[i] = height * (1 - soft * (0.08 + drift * 0.2) + flowering * drift * 0.085)
+      field.bend[i] = 0.06 + bend * bend * 0.3 + soft * (0.22 + bend * 0.092)
+      field.tint[i] = tint + flowering * (1 - tint) * 0.82 * drift
       field.cellOf[i] = c
       field.cellBlade[c] = i
     }
@@ -245,7 +258,8 @@ export function bladeLean(bx: number, bz: number, time: number, pushers: Float32
   const gust = 0.55 + 0.45 * Math.sin(time * 0.55 - (bx * WIND_DIR.x + bz * WIND_DIR.z) * 0.22)
   const phase = time * 1.7 + bx * 0.37 + bz * 0.23
   const sway = Math.sin(phase) * 0.6 + Math.sin(phase * 2.3 + 1.7) * 0.25
-  const wind = gust * (0.07 + 0.06 * sway)
+  const ripple = Math.sin(time * 2.45 - bx * 1.91 + bz * 0.46)
+  const wind = gust * (0.128 + 0.076 * sway + 0.044 * ripple)
   out.x = WIND_DIR.x * wind
   out.z = WIND_DIR.z * wind
 
@@ -272,7 +286,7 @@ const py = new Float32Array(BLADE_SEGMENTS + 1)
 const pz = new Float32Array(BLADE_SEGMENTS + 1)
 const PICK_TOLERANCE = 0.025
 /** No blade tip strays further than this from its base. */
-const MAX_TIP_OFFSET = 2.2
+const MAX_TIP_OFFSET = MAX_LEAN + 0.12
 
 /**
  * Finds the nearest standing blade along the ray within reach. Writes it to `out` and returns true, or returns false.
@@ -302,29 +316,49 @@ export function pickBlade(field: Field, growth: Growth, ray: Ray, reach: number,
       const bz = field.z[i]
       const h = grownHeight(field, growth, i, alien)
       bladeLean(bx, bz, time, pushers, lean)
-      const fx = Math.sin(field.yaw[i]) * field.bend[i] + lean.x
-      const fz = Math.cos(field.yaw[i]) * field.bend[i] + lean.z
+      const distance = distToSegment2D(bx, bz, ray.ox, ray.oz, ex, ez)
+      if (distance > (field.bend[i] + Math.hypot(lean.x, lean.z) + 0.51) * h + 0.12) continue
 
-      // Cheap reject: the blade never strays further than its tip offset from its base.
-      const reachXZ = Math.hypot(fx, fz) * h + 0.1
-      if (distToSegment2D(bx, bz, ray.ox, ray.oz, ex, ez) > reachXZ) continue
-
-      for (let r = 0; r <= BLADE_SEGMENTS; r++) {
-        const t = r / BLADE_SEGMENTS
-        const w = t * t * h
-        px[r] = bx + fx * w
-        py[r] = t * h
-        pz[r] = bz + fz * w
-      }
-
-      const w = field.width[i] * 0.5
-      for (let r = 0; r < BLADE_SEGMENTS; r++) {
-        const s = raySegment(ray, px[r], py[r], pz[r], px[r + 1], py[r + 1], pz[r + 1])
-        if (s.s < 0.05 || s.s >= bestS) continue
-        const t = (r + s.u) / BLADE_SEGMENTS
-        if (s.dist < w * bladeTaper(t) + PICK_TOLERANCE) {
-          best = i
-          bestS = s.s
+      // Mirrors standingVertex in grass.ts at the two hand tools' picking distances.
+      for (let leaf = 0; leaf < TUFT_LEAVES; leaf++) {
+        const yaw = field.yaw[i] + leaf * 2.39996
+        const random = (field.tint[i] * 17.53 + leaf * 0.38197) % 1
+        const bend = Math.min(0.86, field.bend[i] + (leaf ? 0.15 + 0.36 * ((random * 3.41) % 1) : 0))
+        const height = h * (leaf ? 0.41 + random * 0.51 : 1)
+        const x = Math.sin(yaw)
+        const z = Math.cos(yaw)
+        const fx = x * bend + lean.x
+        const fz = z * bend + lean.z
+        const offset = Math.hypot(fx, fz) * height
+        if (distance > offset + 0.12) continue
+        const reachScale = MAX_LEAN / Math.max(MAX_LEAN, offset)
+        // The softest leaves turn downwards past their crest, while seed stalks stay upright.
+        const droop = smoothstep(0.32, 0.73, field.bend[i] + 0.35 * (bend - field.bend[i])) * 0.46
+        const rows = leaf ? SIDE_SEGMENTS : BLADE_SEGMENTS
+        for (let r = 0; r <= rows; r++) {
+          const t = r / rows
+          const w = t * t * height * reachScale
+          px[r] = bx + x * leaf * 0.013 + fx * w
+          py[r] = (t - droop * t ** 4) * height
+          pz[r] = bz + z * leaf * 0.013 + fz * w
+        }
+        const seeded = !leaf && field.tint[i] >= SEED_STALK
+        const w = field.width[i] * 0.5 * (leaf ? 0.14 + 0.21 * random : 0.34 + 0.24 * droop)
+        for (let r = 0; r < rows; r++) {
+          const s = raySegment(ray, px[r], py[r], pz[r], px[r + 1], py[r + 1], pz[r + 1])
+          if (s.s < 0.05 || s.s >= bestS) continue
+          const t = (r + s.u) / rows
+          const width = seeded ? field.width[i] * (0.052 + 0.14 * smoothstep(0.78, 0.89, t)) : w
+          let radius = width * bladeTaper(t)
+          if (seeded && t > 0.77) {
+            // Petals and spikelets are short enough to include in the stem's picking radius.
+            const head = field.tint[i] > BLOOM_STALK ? 0.041 * smoothstep(0.95, 0.985, t) : 0.031 * smoothstep(0.77, 0.84, t)
+            radius = Math.max(radius, head * Math.min(1, height * 1.35))
+          }
+          if (s.dist < radius + PICK_TOLERANCE) {
+            best = i
+            bestS = s.s
+          }
         }
       }
     }

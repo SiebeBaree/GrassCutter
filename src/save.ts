@@ -98,9 +98,11 @@ export function encodeSave(save: Save, cellBlade: Int32Array) {
   bytes.set(header, 4)
   const bits = bytes.subarray(4 + header.length)
   let k = 0
-  for (const i of cellBlade) {
+  // An indexed scan avoids a million iterator steps on the frame that autosaves.
+  for (let cell = 0; cell < cellBlade.length; cell++) {
+    const i = cellBlade[cell]
     if (i < 0) continue
-    if (save.growth[i]) bits[k >> 3] |= 1 << (k & 7)
+    bits[k >> 3] |= Number(save.growth[i] > 0) << (k & 7)
     k++
   }
   return bytes

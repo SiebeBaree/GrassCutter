@@ -1,5 +1,6 @@
-import { ACESFilmicToneMapping, PerspectiveCamera, Vector3, WebGLRenderer } from 'three'
+import { ACESFilmicToneMapping, PerspectiveCamera, SpotLight, Vector3, WebGLRenderer } from 'three'
 import { createAudio, type Audio, type Placement } from './audio'
+import { castShadows } from './bake'
 import { downloadCertificate } from './certificate'
 import { createCows } from './cows'
 import { createCutting, type Cutter } from './cutting'
@@ -9,12 +10,15 @@ import { createGrass } from './grass'
 import { createHud, formatDuration } from './hud'
 import { renderIcons } from './icons'
 import { FARMER, ROBOT_DOOR, SPAWN, STALL, TRADE_DISTANCE } from './layout'
+import { createLens } from './lens'
+import { markMachine } from './temporal'
 import { daylightAt } from './light'
 import { createMinimap, type Minimap } from './minimap'
 import { createMower } from './mower'
 import { createNoiseTexture } from './noise'
 import { createParticles } from './particles'
 import { createPlayer } from './player'
+import { createPlayerShadow } from './playerShadow'
 import { createRider } from './rider'
 import { createRobots } from './robots'
 import { clearSave, loadSave, writeSave, type Save } from './save'
@@ -30,10 +34,12 @@ import { createViewmodel } from './viewmodel'
 import { createWorld } from './world'
 import './style.css'
 
-/** Frame rate cap while playing. Higher refresh rates would only burn battery. */
-const MAX_FPS = 60
-/** The scene behind a menu or the shop barely moves, so it gets half the frames. */
+/** Allow one frame per refresh on a 120 Hz display. */
+const MAX_FPS = 120
+/** The scene behind a menu or the shop barely moves. */
 const MENU_FPS = 30
+/** Keep the same resolution budget on all displays, regardless of refresh rate. */
+const RESOLUTION_BUDGET_MS = 22.5
 const AUTOSAVE_SECONDS = 5
 /** Seconds of fireworks once the meadow is cleared. */
 const SHOW_SECONDS = 32
@@ -48,7 +54,17 @@ const PUSH = { body: [0.9, 0.32], rider: [1.4, 0.55], deck: [1.0, 0.5] } as cons
 const app = document.querySelector<HTMLDivElement>('#app')
 if (!app) throw new Error('Missing #app')
 
-const renderer = new WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+function createRenderer() {
+  // The HDR target owns scene depth. The canvas only presents the finished frame.
+  if (!matchMedia('(pointer: coarse)').matches) {
+    const canvas = document.createElement('canvas')
+    const context = canvas.getContext('webgl2', { powerPreference: 'high-performance', antialias: false, depth: false, alpha: false })
+    if (context?.getExtension('EXT_color_buffer_float')) return new WebGLRenderer({ canvas, context })
+  }
+  return new WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+}
+
+const renderer = createRenderer()
 // Thin blades alias at low resolution, but past 1.5x the extra pixels cost far more than they show.
 let pixelRatio = Math.min(window.devicePixelRatio, 1.5)
 renderer.setPixelRatio(pixelRatio)
@@ -76,9 +92,14 @@ function claimTab() {
 }
 
 const ownsTab = await claimTab()
+const resources = import('./assets').then(({ loadAssets }) => loadAssets(renderer))
 const field = createField()
 // Restore progress before building the grass: it reads the blades once to set itself up.
-const saved = ownsTab ? await loadSave(field.cellBlade) : null
+const [saved, assets] = await Promise.all([ownsTab ? loadSave(field.cellBlade) : null, resources]).catch((error: unknown) => {
+  const loading = document.getElementById('loading')
+  if (loading) loading.textContent = "The meadow couldn't load. Reload to try again."
+  throw error
+})
 const growth = saved?.growth ?? new Uint8Array(BLADE_COUNT).fill(255)
 const holdings: Holdings = { coins: saved?.coins ?? 0, tier: saved?.tier ?? 0, robots: saved?.robots ?? [] }
 let earned = saved?.earned ?? 0
@@ -89,17 +110,21 @@ let hasSave = saved !== null
 let minimap: Minimap | null = null
 const grass = createGrass(field, growth, createNoiseTexture(), (d) => minimap?.cellChanged(d))
 grass.restoreAlien(saved?.alien ?? [])
-const world = createWorld(renderer, grass.uniforms, field.edgeScale)
+const lens = createLens(renderer)
+const world = createWorld(renderer, grass.uniforms, assets, lens.hdr)
 const maxAnisotropy = renderer.capabilities.getMaxAnisotropy()
-const sign = createSign(maxAnisotropy)
-const shop = createShop(maxAnisotropy)
-const mower = createMower()
-const rider = createRider()
-const trimmer = createTrimmer()
+const sign = createSign(maxAnisotropy, assets)
+const shop = createShop(maxAnisotropy, assets)
+const mower = createMower(true)
+const rider = createRider(assets.tractor, true)
+const trimmer = createTrimmer(true)
 const particles = createParticles()
 const sunflowers = createSunflowers(field, saved ? saved.sunflowers : null)
 const audio = createAudio()
 const player = createPlayer(saved?.player ?? SPAWN)
+
+const shadow = createPlayerShadow()
+world.scene.add(shadow.mesh)
 
 let time = 0
 
@@ -134,7 +159,7 @@ function onFlower(flower: Flower, harvested: boolean, by: Cutter) {
 }
 
 const cutting = createCutting(field, growth, grass, sunflowers, { onFlower })
-const robots = createRobots(field, growth, grass, sunflowers, cutting, holdings.robots, {
+const robots = createRobots(field, growth, grass, sunflowers, cutting, holdings.robots, assets.tractor, {
   onCut: (count) => earn(count),
   onSound(kind, x, z) {
     const at = placement(x, z)
@@ -149,7 +174,7 @@ const robots = createRobots(field, growth, grass, sunflowers, cutting, holdings.
   },
 })
 robots.tidy()
-const cows = createCows(field, growth, grass, sunflowers, saved?.cows ?? [], {
+const cows = createCows(field, growth, grass, sunflowers, saved?.cows ?? [], assets.cow, {
   onPat(x, z) {
     const at = placement(x, z)
     audio.plop(at)
@@ -161,10 +186,21 @@ const cows = createCows(field, growth, grass, sunflowers, saved?.cows ?? [], {
   },
 })
 const ufo = createUfo(field)
+// Keep the light count stable when equipping the rider or starting a UFO visit.
+const headlights = [-1, 1].map((side) => {
+  const lamp = new SpotLight('#fff3d4', 0, 16, 0.525, 0.82, 1.32)
+  world.scene.add(lamp, lamp.target)
+  return { lamp, side }
+})
+world.scene.add(ufo.glow)
 world.scene.add(...grass.meshes, grass.clippings, sign.group, shop.group, mower.group, rider.group, trimmer.group, sunflowers.mesh, robots.group, cows.group, ufo.group, ...particles.meshes)
 
+for (const root of [sign.group, shop.group, mower.group, rider.group, trimmer.group, sunflowers.mesh, cows.group, ufo.group]) castShadows(root)
+
+if (lens.hdr) for (const root of [mower.group, rider.group, trimmer.group]) markMachine(root)
+
 const camera = new PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 1500)
-const viewmodel = createViewmodel(renderer)
+const viewmodel = createViewmodel(world.scene)
 viewmodel.resize(camera.aspect)
 minimap = createMinimap(document.body, grass.bladesPerCell, grass.uncutPerCell)
 
@@ -235,10 +271,14 @@ function save() {
 /** Puts the machines where they belong this frame, so a fresh one never flashes at the origin. */
 function placeMachines(running: boolean) {
   const id = toolId()
-  if (id === 'mower') mower.update(player.state, time, running)
-  if (id === 'rider') rider.update(player.state, time, running, player.steer)
-  mower.group.updateMatrixWorld()
-  rider.group.updateMatrixWorld()
+  // The chute needs its parent transform before the renderer updates the scene.
+  if (id === 'mower') {
+    mower.update(player.state, time, running)
+    mower.group.updateWorldMatrix(false, false)
+  } else if (id === 'rider') {
+    rider.update(player.state, time, running, player.steer)
+    rider.group.updateWorldMatrix(false, false)
+  }
 }
 
 function equip(next: Tier) {
@@ -539,7 +579,7 @@ const hud = createHud(document.body, {
     if (playing) pickSlot(slot)
   },
 }, touchMode)
-hud.setIcons(renderIcons())
+hud.setIcons(renderIcons(assets.tractor))
 
 const pausedMenu = () => (finishedAt !== null ? 'finished' : away ? 'away' : 'paused')
 hud.update(holdings.coins, cutShare(), holdings.tier, tool)
@@ -733,6 +773,7 @@ function setPushers() {
 // Frame pacing: render no more than MAX_FPS (MENU_FPS behind the menu), and lower the resolution
 // if the machine can't keep up.
 let last = performance.now()
+let nextFrame = 0
 /** Milliseconds of main-thread work per frame, smoothed. Read from the console in development. */
 let workMs = 0
 let measuredFrames = 0
@@ -741,10 +782,10 @@ let wasPlaying = false
 
 renderer.setAnimationLoop((now) => {
   const frameMs = 1000 / (playing ? MAX_FPS : MENU_FPS)
-  // Skip a display refresh only when it comes well before the next frame is due. Measuring from the
-  // last frame drawn, with slack for vsync jitter, keeps 60 Hz screens at every refresh and 120 Hz at every other.
+  // Carry fractional refresh intervals across frames. Reset after a pause instead of trying to catch up.
+  if (playing === wasPlaying && now + 1 < nextFrame) return
+  nextFrame = (playing !== wasPlaying || now - nextFrame >= frameMs ? now : nextFrame) + frameMs
   const elapsed = now - last
-  if (elapsed < frameMs * 0.65) return
   last = now
   // The clock follows real time so the fireworks stay in step with their sounds; movement takes smaller steps.
   const seconds = Math.min(0.25, elapsed / 1000)
@@ -761,7 +802,7 @@ renderer.setAnimationLoop((now) => {
     measuredMs += elapsed
     if (measuredFrames === 120) {
       // Below about 45 fps on average: fewer pixels.
-      if (measuredMs > 120 * frameMs * 1.35 && pixelRatio > 1) {
+      if (measuredMs > 120 * RESOLUTION_BUDGET_MS && pixelRatio > 1) {
         pixelRatio = Math.max(1, pixelRatio - 0.25)
         renderer.setPixelRatio(pixelRatio)
       }
@@ -807,7 +848,7 @@ renderer.setAnimationLoop((now) => {
     hands.set(x - Math.sin(yaw) * 0.32 + Math.cos(yaw) * 0.24, 0.98, z - Math.cos(yaw) * 0.32 - Math.sin(yaw) * 0.24)
     if (!working) trim.spin = Math.max(0, trim.spin - dt * 2)
     placeTrimmer(working ? 0 : Infinity)
-    trimmer.update(trim.x, trim.z, hands, time, dt, trim.spin)
+    trimmer.update(trim.x, trim.z, hands, time, dt, trim.spin, yaw)
   }
   const engine = id === 'mower' || id === 'rider' || id === 'trimmer' ? id : null
   const engineOn = working && (id === 'trimmer' ? trim.spin > 0.05 : engine !== null)
@@ -848,8 +889,16 @@ renderer.setAnimationLoop((now) => {
   hud.setPrompt(playing && nearFarmer())
 
   const day = Math.min(daylightAt(clock), showDaylight())
-  world.setDaylight(day)
-  viewmodel.setDaylight(day)
+  world.update(day, clock, camera)
+  shop.setDaylight(day)
+  for (const { lamp, side } of headlights) {
+    lamp.intensity = rider.group.visible ? 15.5 * (1 - day) ** 2 : 0
+    if (!lamp.intensity) continue
+    const { x, z } = rider.forward
+    const offset = side * 0.153
+    lamp.position.set(rider.group.position.x + x * 1.69 - z * offset, 0.78, rider.group.position.z + z * 1.69 + x * offset)
+    lamp.target.position.set(lamp.position.x + x * 6.6 - z * side * 0.89, 0.11, lamp.position.z + z * 6.6 + x * side * 0.89)
+  }
   audio.setNight(day < 0.5)
   followUfo(ufo.update(time, day < 0.5, active, player.state))
   if (finishedAt === null && grass.standing === 0) finish()
@@ -858,7 +907,8 @@ renderer.setAnimationLoop((now) => {
     if (playing) hud.toast(touchMode ? 'Pause for your certificate' : 'Press Esc for your certificate', 6)
   }
 
-  grass.update(time, camera.position)
+  shadow.update(player, id)
+  grass.update(time, camera)
   particles.update(time)
   minimap?.update(time, player.state, grass.standing, sunflowers.positions, robots.positions)
   viewmodel.update(time, dt, player.bob, lookX, lookY)
@@ -870,12 +920,8 @@ renderer.setAnimationLoop((now) => {
     hud.refreshShop(holdings)
   }
 
-  renderer.clear()
-  renderer.render(world.scene, camera)
-  if (id === 'clipper' || id === 'scissors' || id === 'sickle') {
-    renderer.clearDepth()
-    renderer.render(viewmodel.scene, viewmodel.camera)
-  }
+  const machine = id === 'mower' ? mower.body : id === 'rider' ? rider.body : id === 'trimmer' ? trimmer.top : null
+  lens.render(world, camera, machine ? null : viewmodel, machine ?? viewmodel.holder)
   workMs += (performance.now() - workStart - workMs) * 0.05
 })
 

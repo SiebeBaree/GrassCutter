@@ -1,4 +1,16 @@
-import { ACESFilmicToneMapping, Box3, DirectionalLight, PerspectiveCamera, PMREMGenerator, Scene, Sphere, Vector3, WebGLRenderer, type Object3D } from 'three'
+import {
+  ACESFilmicToneMapping,
+  Box3,
+  DirectionalLight,
+  PerspectiveCamera,
+  PMREMGenerator,
+  Scene,
+  Sphere,
+  Vector3,
+  WebGLRenderer,
+  type Group,
+  type Object3D,
+} from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import type { Icons } from './hud'
 import { createMower } from './mower'
@@ -13,7 +25,7 @@ const SIZE = 192
  * Photographs each tool and a robot from the same models the game uses, for the hotbar and the shop.
  * Uses a small renderer of its own with a transparent background, then throws it away.
  */
-export function renderIcons(): Icons {
+export function renderIcons(tractor: Group): Icons {
   const canvas = document.createElement('canvas')
   canvas.width = SIZE
   canvas.height = SIZE
@@ -63,7 +75,8 @@ export function renderIcons(): Icons {
   const mower = createMower()
   mower.show(true, -Infinity)
   mower.update({ x: 0, z: 1.4, yaw: 0 }, 1, false)
-  const rider = createRider()
+  const rider = createRider(tractor)
+  rider.group.getObjectByName('Footprint')!.removeFromParent()
   rider.show(true)
   rider.update({ x: 0, z: 0, yaw: 0 }, 0, false, 0)
   const robot = buildRobot(ROBOT_COLORS[0])

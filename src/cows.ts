@@ -1,5 +1,6 @@
-import { ConeGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial, SphereGeometry, TorusGeometry } from 'three'
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
+import { AnimationMixer, Group, Mesh, MeshStandardMaterial, SphereGeometry } from 'three'
+import { clone } from 'three/addons/utils/SkeletonUtils.js'
+import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { bake } from './bake'
 import { CHUNK, CHUNKS, forEachStandingNear, inMeadow, MAP_HALF, type Field, type Growth, type Vec2 } from './field'
 import type { Grass } from './grass'
@@ -33,105 +34,52 @@ const LOOK_AROUND = 10
 /** How the cows bend the grass around them. */
 const PUSH = { radius: 1.1, strength: 0.42 }
 
-const hide = new MeshStandardMaterial({ color: '#f1ede4', roughness: 0.85 })
-const spots = new MeshStandardMaterial({ color: '#1d1c1f', roughness: 0.8 })
-const pink = new MeshStandardMaterial({ color: '#e9a3a0', roughness: 0.7 })
-const hoof = new MeshStandardMaterial({ color: '#3a2c22', roughness: 0.8 })
-const horn = new MeshStandardMaterial({ color: '#efe5c8', roughness: 0.5 })
-const dung = new MeshStandardMaterial({ color: '#4f3418', roughness: 0.55, metalness: 0.05 })
-
-function box(w: number, h: number, d: number, r: number, material: MeshStandardMaterial, x: number, y: number, z: number) {
-  const mesh = new Mesh(new RoundedBoxGeometry(w, h, d, 3, r), material)
-  mesh.position.set(x, y, z)
-  return mesh
-}
-
-function blob(rx: number, ry: number, rz: number, material: MeshStandardMaterial, x: number, y: number, z: number) {
-  const mesh = new Mesh(new SphereGeometry(1, 14, 10), material)
-  mesh.scale.set(rx, ry, rz)
-  mesh.position.set(x, y, z)
-  return mesh
-}
-
-/** A Holstein about 1.35 m at the shoulder, facing -Z, origin on the ground under its middle. */
-function buildCow(seed: number) {
-  const torso = new Group()
-  torso.add(box(0.72, 0.68, 1.62, 0.22, hide, 0, 1.0, 0))
-  // Black patches painted on the hide: flat blobs just proud of each side and the back. Each cow gets its own.
-  const patches = [
-    [1, 1.08, -0.3, 0.3, 0.24],
-    [-1, 0.96, 0.25, 0.34, 0.22],
-    [1, 0.9, 0.45, 0.2, 0.16],
-    [-1, 1.14, -0.45, 0.2, 0.17],
-  ]
-  for (const [k, [side, y, z, rz, ry]] of patches.entries()) {
-    const flip = seed && k % 2 ? -1 : 1
-    torso.add(blob(0.03, ry, rz, spots, side * flip * 0.35, y, z * (seed ? -1 : 1)))
-  }
-  torso.add(blob(0.24, 0.03, 0.28, spots, 0.05, 1.335, seed ? -0.3 : 0.32))
-  torso.add(blob(0.17, 0.1, 0.19, pink, 0, 0.66, 0.42))
-  const body = bake(torso)
-
-  const legs = [
-    [-0.22, -0.56],
-    [0.22, -0.56],
-    [-0.22, 0.6],
-    [0.22, 0.6],
-  ].map(([x, z]) => {
-    const hip = new Group()
-    hip.position.set(x, 0.78, z)
-    const parts = new Group()
-    parts.add(new Mesh(new CylinderGeometry(0.1, 0.075, 0.7, 10).translate(0, -0.35, 0), hide))
-    parts.add(new Mesh(new CylinderGeometry(0.078, 0.085, 0.1, 10).translate(0, -0.73, 0), hoof))
-    hip.add(bake(parts))
-    return hip
-  })
-
-  // The head hangs from the neck; lowering the neck brings the mouth down to the grass.
-  const neck = new Group()
-  neck.position.set(0, 1.18, -0.78)
-  const headParts = new Group()
-  headParts.add(
-    box(0.36, 0.36, 0.48, 0.12, hide, 0, -0.02, -0.3),
-    box(0.33, 0.24, 0.2, 0.09, pink, 0, -0.1, -0.56),
-    blob(0.13, 0.12, 0.14, spots, 0.1, 0.08, -0.32),
-    blob(0.035, 0.035, 0.035, spots, -0.17, 0.05, -0.4),
-    blob(0.035, 0.035, 0.035, spots, 0.17, 0.05, -0.4),
-  )
-  for (const side of [-1, 1]) {
-    const ear = box(0.2, 0.05, 0.12, 0.02, hide, side * 0.26, 0.05, -0.18)
-    ear.rotation.z = side * -0.3
-    const tip = new Mesh(new ConeGeometry(0.03, 0.12, 8), horn)
-    tip.position.set(side * 0.13, 0.2, -0.22)
-    tip.rotation.z = side * -0.5
-    headParts.add(ear, tip)
-  }
-  const head = bake(headParts)
-  neck.add(head)
-
-  const tail = new Group()
-  tail.position.set(0, 1.24, 0.82)
-  const tailParts = new Group()
-  tailParts.add(new Mesh(new CylinderGeometry(0.02, 0.02, 0.62, 6).translate(0, -0.31, 0), hide))
-  tailParts.add(blob(0.05, 0.09, 0.05, spots, 0, -0.66, 0))
-  tail.add(bake(tailParts))
-
+/** Each cow needs its own skeleton, but shares the skin and animation data. */
+function buildCow(asset: GLTF, index: number) {
   const group = new Group()
-  group.add(body, neck, tail, ...legs)
-  return { group, body, neck, tail, legs }
+  const cow = clone(asset.scene)
+  cow.rotation.y = Math.PI
+  cow.scale.setScalar(index ? 0.96 : 1)
+  group.add(cow)
+  const mixer = new AnimationMixer(cow)
+  const action = (name: string) => {
+    const clip = asset.animations.find((a) => a.name === name)
+    if (!clip) throw new Error(`Missing cow animation ${name}`)
+    return mixer.clipAction(clip)
+  }
+  const actions = {
+    stand: action('idle'),
+    graze: action('graze'),
+    walk: action('walk'),
+  }
+  let current = actions.graze
+  current.play().time = index * 1.8
+  return {
+    group,
+    animate(mode: Mode, speed: number, dt: number) {
+      const next = actions[mode]
+      if (current !== next) {
+        current.fadeOut(0.38)
+        next.reset().fadeIn(0.38).play()
+        current = next
+      }
+      actions.walk.timeScale = Math.max(0.18, speed / 1.1)
+      mixer.update(dt)
+    },
+  }
 }
 
-/** A cartoon cow pat: a swirl of three rings and a tip. */
 function buildPat() {
   const parts = new Group()
-  for (const [k, r] of [0.2, 0.15, 0.1].entries()) {
-    const ring = new Mesh(new TorusGeometry(r, 0.06 - k * 0.01, 8, 18), dung)
-    ring.rotation.x = Math.PI / 2
-    ring.position.y = 0.05 + k * 0.08
-    parts.add(ring)
+  const material = new MeshStandardMaterial({ color: '#49351e', roughness: 0.71 })
+  const geometry = new SphereGeometry(1, 12, 7)
+  for (let i = 0; i < 13; i++) {
+    const lump = new Mesh(geometry, material)
+    const r = Math.sqrt(i) * 0.04
+    lump.position.set(Math.sin(2.4 * i) * r, 0.035 - r * 0.2, Math.cos(2.4 * i) * r)
+    lump.scale.set(0.145 - r * 0.45, 0.055 - r * 0.16, 0.12 - r * 0.21)
+    parts.add(lump)
   }
-  parts.add(blob(0.07, 0.07, 0.07, dung, 0, 0.27, 0))
-  parts.add(blob(0.17, 0.05, 0.17, dung, 0, 0.04, 0))
   return bake(parts)
 }
 
@@ -149,8 +97,6 @@ type Cow = {
   untilPat: number
   nextMoo: number
   speed: number
-  stride: number
-  bite: number
 }
 
 type Pat = { mesh: Group; at: number }
@@ -168,16 +114,35 @@ const STARTS: CowSave[] = [
 ]
 
 /** The cows. Pass their saved spots, or an empty list for a new herd. */
-export function createCows(field: Field, growth: Growth, grass: Grass, sunflowers: Sunflowers, saved: CowSave[], hooks: Hooks, random = Math.random) {
+export function createCows(
+  field: Field,
+  growth: Growth,
+  grass: Grass,
+  sunflowers: Sunflowers,
+  saved: CowSave[],
+  asset: GLTF,
+  hooks: Hooks,
+  random = Math.random
+) {
   const group = new Group()
   const states = STARTS.map((start, k) => {
     const s = saved[k]
     return s && Number.isFinite(s.x + s.z + s.yaw) && inMeadow(field, s.x, s.z, 1) ? { ...s } : { ...start }
   })
   const cows: Cow[] = states.map((state, k) => {
-    const model = buildCow(k)
+    const model = buildCow(asset, k)
     group.add(model.group)
-    return { state, model, mode: 'graze', target: null, until: 0, nextBite: 0, untilPat: PAT_SECONDS[0] * (0.4 + random() * 0.6), nextMoo: 8 + random() * 30, speed: 0, stride: 0, bite: 0 }
+    return {
+      state,
+      model,
+      mode: 'graze',
+      target: null,
+      until: 0,
+      nextBite: 0,
+      untilPat: PAT_SECONDS[0] * (0.4 + random() * 0.6),
+      nextMoo: 8 + random() * 30,
+      speed: 0,
+    }
   })
 
   const pats: Pat[] = []
@@ -286,7 +251,7 @@ export function createCows(field: Field, growth: Growth, grass: Grass, sunflower
         c.nextBite = time + BITE_SECONDS * (0.8 + random() * 0.4)
         const m = mouthOf(c)
         const i = standingNear(m.x, m.z, 0.7)
-        if (i >= 0 && grass.cut(i)) c.bite = time
+        if (i >= 0) grass.cut(i)
         else c.until = Math.min(c.until, time + 2)
       }
       if (time > c.until) {
@@ -327,23 +292,6 @@ export function createCows(field: Field, growth: Growth, grass: Grass, sunflower
         a.state.z *= 1 - 0.5 / r
       }
     }
-  }
-
-  function animate(c: Cow, time: number, dt: number) {
-    const { model, state: s } = c
-    model.group.position.set(s.x, 0, s.z)
-    model.group.rotation.y = s.yaw
-    c.stride += c.speed * dt * 4.2
-    const swing = Math.sin(c.stride) * 0.38 * Math.min(1, c.speed / 0.3)
-    model.legs.forEach((leg, k) => (leg.rotation.x = (k === 0 || k === 3 ? 1 : -1) * swing))
-    model.body.position.y = Math.abs(Math.sin(c.stride)) * 0.02
-    // Head down to the grass while grazing, chewing; up and looking about otherwise.
-    const down = c.mode === 'graze' ? 1.05 : c.mode === 'walk' ? 0.25 : 0.05
-    model.neck.rotation.x += (-down - model.neck.rotation.x) * Math.min(1, dt * 2.5)
-    const chew = c.mode === 'graze' ? Math.sin(time * 9) * 0.03 * Math.max(0, 1 - (time - c.bite) / 1.5) : 0
-    model.neck.rotation.y = c.mode === 'stand' ? Math.sin(time * 0.6 + s.x) * 0.5 : chew
-    model.tail.rotation.x = 0.12 + Math.sin(time * 1.7 + s.z) * 0.08
-    model.tail.rotation.z = Math.sin(time * 2.3 + s.x) * 0.25
   }
 
   /** Pushes a body of `radius` at p out of every cow. Returns the cow it bumped, if any. */
@@ -391,14 +339,22 @@ export function createCows(field: Field, growth: Growth, grass: Grass, sunflower
           if (!working) c.untilPat = Math.max(c.untilPat, 1)
           think(c, time, dt, player)
         }
-        animate(c, time, dt)
+        c.model.group.position.set(c.state.x, 0, c.state.z)
+        c.model.group.rotation.y = c.state.yaw
+        c.model.animate(c.mode, c.speed, dt)
       }
       if (active) {
         separate()
         // Robots walk around cows too.
         for (const o of others) push(o, 0.5)
       }
-      cows.forEach((c, k) => pushers.set([c.state.x, c.state.z, PUSH.radius, PUSH.strength], (slot + k) * 4))
+      for (let k = 0; k < cows.length; k++) {
+        const p = (slot + k) * 4
+        pushers[p] = cows[k].state.x
+        pushers[p + 1] = cows[k].state.z
+        pushers[p + 2] = PUSH.radius
+        pushers[p + 3] = PUSH.strength
+      }
 
       for (let k = pats.length - 1; k >= 0; k--) {
         const age = time - pats[k].at

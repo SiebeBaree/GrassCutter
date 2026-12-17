@@ -157,6 +157,8 @@ export function createHud(root: HTMLElement, handlers: Handlers, touch: boolean)
   let toastTimer = 0
   let shownCoins = -1
   let shownShare = ''
+  let lastCutShare = -1
+  let shownTarget = 'none'
   let shownTool = -1
   let shownTier = -1
   let icons: Icons | null = null
@@ -283,11 +285,14 @@ export function createHud(root: HTMLElement, handlers: Handlers, touch: boolean)
         shownCoins = whole
         walletAmount.textContent = fmt.format(whole)
       }
-      const text = formatShare(cutShare)
-      if (text !== shownShare) {
-        shownShare = text
-        share.textContent = `${text} cut`
-        fill.style.transform = `scaleX(${cutShare})`
+      if (cutShare !== lastCutShare) {
+        lastCutShare = cutShare
+        const text = formatShare(cutShare)
+        if (text !== shownShare) {
+          shownShare = text
+          share.textContent = `${text} cut`
+          fill.style.transform = `scaleX(${cutShare})`
+        }
       }
       if (tool !== shownTool || tier !== shownTier) {
         shownTool = tool
@@ -301,6 +306,8 @@ export function createHud(root: HTMLElement, handlers: Handlers, touch: boolean)
     },
     /** Normal, aimed at grass, aimed at a sunflower. */
     setTarget(target: 'none' | 'grass' | 'flower') {
+      if (target === shownTarget) return
+      shownTarget = target
       crosshair.classList.toggle('active', target !== 'none')
       crosshair.classList.toggle('flower', target === 'flower')
     },
@@ -309,15 +316,14 @@ export function createHud(root: HTMLElement, handlers: Handlers, touch: boolean)
       crosshair.hidden = !visible
     },
     setPrompt(visible: boolean) {
-      prompt.hidden = !visible
+      const hidden = !visible
+      if (prompt.hidden !== hidden) prompt.hidden = hidden
     },
     /** The farmer's words at screen position (x, y), or hide them with null. */
     setBubble(text: string | null, x = 0, y = 0) {
-      if (text === null) {
-        bubble.hidden = true
-        return
-      }
-      bubble.hidden = false
+      const hidden = text === null
+      if (bubble.hidden !== hidden) bubble.hidden = hidden
+      if (hidden) return
       if (bubble.textContent !== text) bubble.textContent = text
       bubble.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(-50%, -100%)`
     },

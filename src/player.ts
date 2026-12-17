@@ -47,6 +47,7 @@ export function createPlayer(start: PlayerState) {
   let vx = 0
   let vz = 0
   let bob = 0
+  let travel = 0
   let eye = EYE_HEIGHT
   let steer = 0
   let gait: Gait = 'walk'
@@ -150,6 +151,7 @@ export function createPlayer(start: PlayerState) {
       collide(gait === 'ride' ? RIDER_RADIUS : BODY_RADIUS)
       const moved = Math.hypot(state.x - px, state.z - pz)
       if (gait !== 'ride') bob += moved * STEP_RATE
+      else travel += moved
       eye += ((gait === 'ride' ? RIDER_EYE : EYE_HEIGHT) - eye) * Math.min(1, dt * 5)
       return gait === 'ride' ? 0 : Math.floor(bob / Math.PI) - before
     },
@@ -157,12 +159,16 @@ export function createPlayer(start: PlayerState) {
       const moving = gait === 'ride' ? 0 : Math.min(1, Math.hypot(vx, vz) / WALK_SPEED)
       // On the riding mower you sit at the back of the seat, with the steering wheel and hood ahead.
       const back = gait === 'ride' ? RIDER_SEAT_BACK : 0
+      // A seated driver leans slightly through a turn. Tie the suspension to distance travelled.
+      const speed = gait === 'ride' ? Math.min(1, Math.hypot(vx, vz) / RIDER.speed) : 0
+      const lean = 0.037 * speed * steer
+      const bounce = speed * (0.008 * Math.sin(travel * 3.4) + 0.004 * Math.sin(travel * 7.65))
       camera.position.set(
-        state.x + Math.sin(state.yaw) * back,
-        eye + Math.abs(Math.sin(bob)) * 0.035 * moving - 0.015 * moving,
-        state.z + Math.cos(state.yaw) * back,
+        state.x + Math.sin(state.yaw) * back + Math.cos(state.yaw) * lean,
+        eye + bounce + Math.abs(Math.sin(bob)) * 0.035 * moving - 0.015 * moving,
+        state.z + Math.cos(state.yaw) * back - Math.sin(state.yaw) * lean
       )
-      camera.rotation.set(state.pitch, state.yaw, Math.sin(bob) * 0.006 * moving, 'YXZ')
+      camera.rotation.set(state.pitch, state.yaw, Math.sin(bob) * 0.006 * moving - lean * 0.36, 'YXZ')
     },
   }
 }

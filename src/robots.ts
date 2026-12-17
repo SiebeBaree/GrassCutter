@@ -1,9 +1,10 @@
 import { CapsuleGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial, SphereGeometry, Vector3 } from 'three'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
-import { bake } from './bake'
+import { finish } from './finishes'
+import { bake, castShadows } from './bake'
 import type { Cutter, Cutting } from './cutting'
 import type { RobotSave } from './economy'
-import { CELLS, CELLS_PER_CHUNK, CHUNK, CHUNKS, forEachStandingNear, inMeadow, MAP_HALF, PARKED, type Field, type Growth, type Vec2 } from './field'
+import { CELLS, CELLS_PER_CHUNK, CHUNK, CHUNKS, forEachStandingNear, inMeadow, MAP_HALF, type Field, type Growth, type Vec2 } from './field'
 import type { Grass } from './grass'
 import { onStall, pushOut, ROBOT_DOOR } from './layout'
 import { createMower, wheel } from './mower'
@@ -20,9 +21,9 @@ import { createHandTool, type HandTool } from './viewmodel'
 /** Accent colour of each robot, also used for its dot on the minimap. */
 export const ROBOT_COLORS = ['#ff8a3d', '#2ec4b6', '#a77bff'] as const
 
-const shell = new MeshStandardMaterial({ color: '#e8ecf1', roughness: 0.35, metalness: 0.1 })
-const joint = new MeshStandardMaterial({ color: '#3b4048', roughness: 0.5, metalness: 0.6 })
-const visor = new MeshStandardMaterial({ color: '#0f1216', roughness: 0.15, metalness: 0.6 })
+const shell = finish('#e8ecf1', 0.1, 0.4)
+const joint = finish('#3b4048', 0.6, 0.57)
+const visor = finish('#0f1216', 0.6, 0.17)
 const eyeLight = new MeshStandardMaterial({ color: '#7ff6ff', emissive: '#59f0ff', emissiveIntensity: 1.8 })
 
 /**
@@ -80,8 +81,20 @@ export function buildRobot(color: string) {
     rounded(0.46, 0.48, 0.34, 0.08, shell, 0, 0.53, 0),
     rounded(0.28, 0.18, 0.03, 0.012, accent, 0, 0.57, -0.17),
     rounded(0.47, 0.05, 0.35, 0.02, joint, 0, 0.32, 0),
-    new Mesh(new CylinderGeometry(0.05, 0.05, 0.08, 12).translate(0, 0.8, 0), joint),
+    new Mesh(new CylinderGeometry(0.05, 0.05, 0.08, 12).translate(0, 0.8, 0), joint)
   )
+  for (let i = 0; i < 6; i++) {
+    torsoParts.add(rounded(0.22, 0.009, 0.022, 0.003, joint, 0, 0.376 + i * 0.018, -0.17))
+  }
+  for (const side of [-1, 1]) {
+    for (const height of [0.39, 0.685]) {
+      const fastener = new Mesh(new CylinderGeometry(0.012, 0.012, 0.012, 6), visor)
+      fastener.rotation.x = Math.PI / 2
+      fastener.position.set(side * 0.154, height, -0.167)
+      torsoParts.add(fastener)
+    }
+    torsoParts.add(rounded(0.053, 0.32, 0.16, 0.019, joint, side * 0.158, 0.541, 0.168))
+  }
   const torso = new Group()
   torso.add(bake(torsoParts))
 
@@ -98,7 +111,7 @@ export function buildRobot(color: string) {
     rounded(0.42, 0.3, 0.34, 0.09, shell, 0, 0.15, 0),
     rounded(0.36, 0.17, 0.04, 0.05, visor, 0, 0.15, -0.16),
     new Mesh(new CylinderGeometry(0.008, 0.008, 0.14, 8).translate(0, 0.36, 0), joint),
-    ...ears,
+    ...ears
   )
   const bulb = new Mesh(new SphereGeometry(0.028, 12, 8), glow)
   bulb.position.y = 0.44
@@ -124,7 +137,7 @@ export function buildRobot(color: string) {
     const lower = new Group()
     lower.add(
       new Mesh(new CapsuleGeometry(0.033, 0.14, 4, 10).translate(0, -0.1, 0), shell),
-      new Mesh(new SphereGeometry(0.045, 12, 8).translate(0, -0.21, 0), joint),
+      new Mesh(new SphereGeometry(0.045, 12, 8).translate(0, -0.21, 0), joint)
     )
     elbow.add(bake(lower))
     const hand = new Group()
@@ -187,7 +200,16 @@ type Hooks = {
   onEngines: (kind: 'trimmer' | 'mower' | 'rider' | null, distance: number) => void
 }
 
-export function createRobots(field: Field, growth: Growth, grass: Grass, sunflowers: Sunflowers, cutting: Cutting, robots: RobotSave[], hooks: Hooks) {
+export function createRobots(
+  field: Field,
+  growth: Growth,
+  grass: Grass,
+  sunflowers: Sunflowers,
+  cutting: Cutting,
+  robots: RobotSave[],
+  tractor: Group,
+  hooks: Hooks
+) {
   const group = new Group()
   const list: Robot[] = []
   const hands = new Vector3()
@@ -227,13 +249,14 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
       group.add(mower.group)
       r.kit = { kind: 'mower', mower }
     } else {
-      const rider = createRider()
+      const rider = createRider(tractor)
       rider.show(true)
       rider.group.add(model.group)
       group.add(rider.group)
       r.kit = { kind: 'rider', rider }
     }
     if (tool !== 'rider' && model.group.parent !== group) group.add(model.group)
+    castShadows(group)
     r.target = null
   }
 
@@ -242,7 +265,22 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
     while (list.length < robots.length) {
       const index = list.length
       const model = buildRobot(ROBOT_COLORS[index])
-      const r: Robot = { state: robots[index], index, model, kit: null, kitTier: -1, target: null, targetSince: 0, closest: Infinity, chunk: -1, nextCut: 0, usedAt: -Infinity, speed: 0, blinkAt: 2 + index, trimPhase: index * 2 }
+      const r: Robot = {
+        state: robots[index],
+        index,
+        model,
+        kit: null,
+        kitTier: -1,
+        target: null,
+        targetSince: 0,
+        closest: Infinity,
+        chunk: -1,
+        nextCut: 0,
+        usedAt: -Infinity,
+        speed: 0,
+        blinkAt: 2 + index,
+        trimPhase: index * 2,
+      }
       group.add(model.group)
       list.push(r)
     }
@@ -309,12 +347,11 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
       const dx = field.x[i] - at.x
       const dz = field.z[i] - at.z
       const d = Math.hypot(dx, dz)
-      if (tooClose && Math.hypot(field.x[i] - r.state.x, field.z[i] - r.state.z) < tooClose) return
       const score = d + turnCost * (1 - (d > 1e-3 ? (dx * f.x + dz * f.z) / d : 1))
-      if (score < bestScore) {
-        bestScore = score
-        best = i
-      }
+      if (score >= bestScore) return
+      if (tooClose && Math.hypot(field.x[i] - r.state.x, field.z[i] - r.state.z) < tooClose) return
+      bestScore = score
+      best = i
     })
 
     if (best < 0) {
@@ -396,11 +433,12 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
 
     if (isMachine(tool)) {
       // Drive the cutting point (deck or trimmer head) over the target. Everything under it goes as it passes.
-      const ahead = Math.hypot(reachPoint(r, { x: 0, z: 0 }).x - s.x, reachPoint(r, { x: 0, z: 0 }).z - s.z)
+      const point = reachPoint(r, { x: 0, z: 0 })
+      const ahead = Math.hypot(point.x - s.x, point.z - s.z)
       const top = tool === 'trimmer' ? PACE.trimmer : tool === 'mower' ? PACE.mower : PACE.rider
       const passing = t.kind === 'rest' || t.kind === 'waypoint'
       steer(r, t.x, t.z, passing ? 0.3 : -ahead, top, tool === 'rider' ? 1.6 : 2.2, dt)
-      const point = reachPoint(r, { x: 0, z: 0 })
+      reachPoint(r, point)
       if (t.kind === 'waypoint' && Math.hypot(s.x - t.x, s.z - t.z) < 0.7) r.target = null
       if (t.kind !== 'rest') {
         if (tool === 'trimmer') {
@@ -523,10 +561,15 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
       model.group.position.y = Math.abs(Math.sin(time * 5 + r.index)) * 0.08
       model.torso.rotation.y = Math.sin(time * 2 + r.index) * 0.5
     } else if (tool === 'mower' || tool === 'rider') {
-      const reach = tool === 'mower' ? 1.32 : 1.15
-      for (const arm of [left, right]) {
-        arm.shoulder.rotation.set(reach, 0, 0)
-        arm.elbow.rotation.x = tool === 'mower' ? 0.15 : 0.6
+      for (const arm of model.arms) {
+        const side = Math.sign(arm.shoulder.position.x)
+        if (tool === 'rider') {
+          arm.shoulder.rotation.set(1.03 + side * look * 0.18, side * 0.305, 0, 'YXZ')
+          arm.elbow.rotation.x = 0.22
+        } else {
+          arm.shoulder.rotation.set(1.32, 0, 0)
+          arm.elbow.rotation.x = 0.15
+        }
       }
       model.group.position.y = 0
       model.torso.rotation.y = 0
@@ -554,7 +597,7 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
     } else if (kit?.kind === 'mower') {
       kit.mower.update(s, time, t?.kind === 'blade' && !celebrating)
     } else if (kit?.kind === 'rider') {
-      kit.rider.update(s, time, t?.kind === 'blade' && !celebrating, 0)
+      kit.rider.update(s, time, t?.kind === 'blade' && !celebrating, -look)
     }
     if (kit?.kind !== 'rider') {
       model.group.position.x = s.x
@@ -568,6 +611,7 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
 
   sync()
   let lastUpdate = 0
+  const deckPoint = { x: 0, z: 0 }
 
   return {
     group,
@@ -603,19 +647,17 @@ export function createRobots(field: Field, growth: Growth, grass: Grass, sunflow
       if (active && working) separate(player)
       hooks.onEngines(engine?.kind ?? null, engine?.distance ?? Infinity)
 
-      const at = { x: 0, z: 0 }
-      for (let k = 0; k < 3; k++) {
-        const r = list[k]
-        const p = (2 + k) * 4
-        if (!r) {
-          grass.pushers.set([PARKED, PARKED, 1, 0], p)
-          continue
-        }
+      // Unused slots start parked and stay parked until the robot is bought.
+      for (const r of list) {
+        const p = (2 + r.index) * 4
         const tool = toolOf(r)
         const machine = tool === 'mower' || tool === 'rider'
         const [radius, strength] = machine ? PUSH[tool] : PUSH.body
-        if (machine) reachPoint(r, at)
-        grass.pushers.set([machine ? at.x : r.state.x, machine ? at.z : r.state.z, radius, strength], p)
+        const at = machine ? reachPoint(r, deckPoint) : r.state
+        grass.pushers[p] = at.x
+        grass.pushers[p + 1] = at.z
+        grass.pushers[p + 2] = radius
+        grass.pushers[p + 3] = strength
       }
     },
     /** Puts every robot back on the meadow's edge if a save left one somewhere odd. */

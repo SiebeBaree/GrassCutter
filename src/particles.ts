@@ -14,7 +14,7 @@ import {
   Vector3,
 } from 'three'
 import { mulberry32, type Vec2 } from './field'
-import { lightUniforms } from './light'
+import { lightUniforms, shadowFragment, shadowVertex } from './light'
 import { createRing } from './ring'
 
 // Confetti, mower clippings and fireworks. Every particle's whole flight is known when it spawns:
@@ -61,6 +61,67 @@ function quad() {
   geometry.setAttribute('position', new Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3))
   geometry.setIndex([0, 1, 2, 0, 2, 3])
   return geometry
+}
+
+/** A small volume of windborne seeds, brightest in shafts of low sunlight. */
+function pollen(uTime: { value: number }) {
+  const shape = quad()
+  const geometry = new InstancedBufferGeometry()
+  geometry.index = shape.index
+  geometry.setAttribute('position', shape.getAttribute('position'))
+  geometry.instanceCount = 520
+  const material = new ShaderMaterial({
+    transparent: true,
+    blending: AdditiveBlending,
+    depthWrite: false,
+    lights: true,
+    uniforms: { ...UniformsUtils.clone(UniformsLib.lights), ...lightUniforms, uTime },
+    vertexShader: /* glsl */ `
+      ${shadowVertex}
+      uniform float uTime;
+      varying vec3 vWorld;
+      varying vec2 vOffset;
+      varying float vFade;
+      void main(){
+        float id=float(gl_InstanceID)+1.0;
+        vec3 seed=fract(id*vec3(0.75487766,0.56984029,0.81917251));
+        float phase=uTime*(0.41+0.74*seed.y)+id;
+        vec2 drift=vec2(0.29,0.116)*uTime*(0.72+0.43*seed.y);
+        vec2 pos=seed.xz*18.0+drift+vec2(cos(phase),sin(phase))*0.26;
+        pos=mod(pos-cameraPosition.xz+9.0,18.0)-9.0;
+        float h=0.53+3.33*seed.y+0.32*sin(phase*1.42);
+        vWorld=vec3(pos.x,h,pos.y)+vec3(cameraPosition.x,0.0,cameraPosition.z);
+        float d=distance(vWorld,cameraPosition);
+        vFade=smoothstep(0.32,1.5,d)*(1.0-smoothstep(4.0,9.0,d));
+        float r=0.005+0.01*fract(id*0.14159);
+        vec4 eye=viewMatrix*vec4(vWorld,1.0);
+        vOffset=position.xy;
+        eye.xy+=vOffset*r;
+        shadowAt(vWorld);
+        gl_Position=projectionMatrix*eye;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      ${shadowFragment}
+      uniform vec3 uSunColor, uSunDir;
+      varying vec3 vWorld;
+      varying vec2 vOffset;
+      varying float vFade;
+      void main(){
+        vec3 view=normalize(vWorld-cameraPosition);
+        float back=pow(max(0.0,dot(view,uSunDir)),6.0);
+        vec3 lit=uSunColor*sunlight()*(0.13+0.81*back)+localLight(vWorld,view)*0.23;
+        float intensity=exp(-5.4*dot(vOffset,vOffset))*vFade;
+        gl_FragColor=vec4(lit*vec3(1.0,0.926,0.78),intensity);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+  })
+  const mesh = new Mesh(geometry, material)
+  mesh.frustumCulled = false
+  mesh.receiveShadow = true
+  return mesh
 }
 
 /** An instanced quad with the per-particle attributes every system here uses, fed round-robin. */
@@ -223,7 +284,7 @@ function sparksMaterial(uTime: { value: number }) {
 }
 
 const CONFETTI_COLORS = ['#ff4d6d', '#ffd166', '#06d6a0', '#1b9aaa', '#f78c6b', '#c77dff', '#ffffff'].map((c) => new Color(c))
-const CHIP_COLORS = ['#3d6b1c', '#56862a', '#7a9a35', '#2f5516'].map((c) => new Color(c))
+const CHIP_COLORS = ['#405b1e', '#687c36', '#989653', '#465829'].map((c) => new Color(c))
 const PETAL_COLORS = ['#ffd23a', '#f2b415', '#ffe27a', '#3a2210', '#4b8a2b'].map((c) => new Color(c))
 const GOLD_COLORS = ['#ffd84d', '#f5b82e', '#fff2a8'].map((c) => new Color(c))
 
@@ -311,7 +372,7 @@ export function createParticles() {
   }
 
   return {
-    meshes: [bits.mesh, sparks.mesh],
+    meshes: [bits.mesh, sparks.mesh, pollen(uTime)],
     /** A burst of confetti above (x, z), raining down around it. */
     confetti(x: number, z: number, time: number) {
       for (let i = 0; i < 420; i++) {
@@ -327,18 +388,9 @@ export function createParticles() {
       for (let i = 0; i < count; i++) {
         const speed = 2.5 + rand() * 3
         const spread = (rand() - 0.5) * 1.2
-        set(
-          origin.x,
-          origin.y,
-          origin.z,
-          (out.x + -out.z * spread) * speed,
-          1 + rand() * 2.2,
-          (out.z + out.x * spread) * speed,
-          1.8,
-          9.8,
-        )
+        set(origin.x, origin.y, origin.z, (out.x + -out.z * spread) * speed, 1 + rand() * 2.2, (out.z + out.x * spread) * speed, 1.8, 9.8)
         const c = CHIP_COLORS[Math.floor(rand() * CHIP_COLORS.length)]
-        bits.spawn(m, time, 0.9 + rand() * 0.6, c, 0.014 + rand() * 0.012, 0, 10 + rand() * 20, 0.5 + rand() * 1.5, rand())
+        bits.spawn(m, time, 0.9 + rand() * 0.6, c, 0.012 + rand() * 0.025, 0.025, 13 + rand() * 24, 0.085 + rand() * 0.19, rand())
       }
     },
     /** A sunflower torn apart: petals and bits of stem flung out from its head. */

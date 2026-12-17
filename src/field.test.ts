@@ -4,8 +4,13 @@ import { BLADE_COUNT, bladeLean, CHUNKS, createField, forEachStandingNear, PARKE
 const field = createField()
 
 describe('field', () => {
+  it('keeps every grid cell mapped to its original v3 save bit', async () => {
+    const hash = await crypto.subtle.digest('SHA-256', field.cellBlade.slice())
+    const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')
+    expect(hex).toBe('fcaa0371de2f8932104b4a377a9ca3c860474d619961c24f61279ba41842cb3e')
+  })
+
   it('generates the same meadow every time', () => {
-    // Saves point at blades by grid cell. If this fingerprint changes, bump SAVE_VERSION in save.ts.
     const sum = (a: Float32Array) => a.reduce((s, v) => s + v, 0)
     expect(field.x.length).toBe(BLADE_COUNT)
     expect(field.chunkStart[CHUNKS * CHUNKS]).toBe(BLADE_COUNT)
@@ -48,9 +53,12 @@ describe('field', () => {
     expect(pickBlade(field, growth, ray, 2, 0, away, pick) && pick.blade).toBe(i)
     pickBlade(field, growth, ray, 0.08, 0, away, pick)
     expect(pick.blade).not.toBe(i)
+    // A ray through an outer leaf of this same tuft, well clear of its centre stalk.
+    const side: Ray = { ...ray, ox: field.x[i] + 0.12, oy: 0.8, oz: field.z[i] + 0.34 }
+    expect(pickBlade(field, growth, side, 0.25, 0, away, pick) && pick.blade).toBe(i)
     growth[i] = 0
-    pickBlade(field, growth, ray, 2, 0, away, pick)
-    expect(pick.blade).not.toBe(i)
+    expect(pickBlade(field, growth, ray, 2, 0, away, pick)).toBe(false)
+    expect(pickBlade(field, growth, side, 0.25, 0, away, pick)).toBe(false)
   })
 
   it('only grows grass back next to standing grass', () => {

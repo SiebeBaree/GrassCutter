@@ -33,7 +33,11 @@ export function createMinimap(root: HTMLElement, bladesPerCell: Uint8Array, uncu
   const image = cellsCtx?.createImageData(MINI, MINI)
   const standing = new Uint16Array(MINI * MINI)
   const total = new Uint16Array(MINI * MINI)
-  let dirty = true
+  // The first upload covers the map. After that only transfer the bounds of changed cells.
+  let left = 0
+  let top = 0
+  let right = MINI - 1
+  let bottom = MINI - 1
   let drawnAt = -Infinity
 
   const paint = (m: number) => {
@@ -79,21 +83,25 @@ export function createMinimap(root: HTMLElement, bladesPerCell: Uint8Array, uncu
   return {
     /** A density texel's standing count changed. */
     cellChanged(d: number) {
-      const m = miniOf(d)
-      const row = Math.floor(d / DENSITY_CELLS) & ~1
-      const col = (d % DENSITY_CELLS) & ~1
-      const at = row * DENSITY_CELLS + col
+      const x = (d % DENSITY_CELLS) >> 1
+      const y = Math.floor(d / DENSITY_CELLS) >> 1
+      const m = y * MINI + x
+      const at = 2 * (y * DENSITY_CELLS + x)
       standing[m] = uncutPerCell[at] + uncutPerCell[at + 1] + uncutPerCell[at + DENSITY_CELLS] + uncutPerCell[at + DENSITY_CELLS + 1]
       paint(m)
-      dirty = true
+      left = Math.min(left, x)
+      top = Math.min(top, y)
+      right = Math.max(right, x)
+      bottom = Math.max(bottom, y)
     },
     /** Redraws a few times a second. `flowers` is only asked for on a redraw. */
     update(time: number, player: PlayerState, remaining: number, flowers: () => readonly Vec2[], robots: readonly Vec2[]) {
       if (!ctx || !cellsCtx || !image || canvas.hidden || time - drawnAt < REDRAW_SECONDS) return
       drawnAt = time
-      if (dirty) {
-        cellsCtx.putImageData(image, 0, 0)
-        dirty = false
+      if (right >= 0) {
+        cellsCtx.putImageData(image, 0, 0, left, top, right - left + 1, bottom - top + 1)
+        left = top = MINI
+        right = bottom = -1
       }
 
       ctx.setTransform(1, 0, 0, 1, 0, 0)

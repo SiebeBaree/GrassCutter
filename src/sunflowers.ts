@@ -3,14 +3,14 @@ import {
   Color,
   CylinderGeometry,
   Float32BufferAttribute,
-  InstancedMesh,
-  Matrix4,
+  Group,
+  Mesh,
   MeshStandardMaterial,
-  Object3D,
+  OctahedronGeometry,
+  DoubleSide,
   Quaternion,
   SphereGeometry,
   Vector3,
-  DynamicDrawUsage,
 } from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { inMeadow, MAP_HALF, raySegment, WIND_DIR, type Field, type Ray, type Vec2 } from './field'
@@ -52,39 +52,50 @@ function part(geometry: BufferGeometry, color: string) {
   return g
 }
 
-/** One flower as a single vertex-coloured mesh, its head turned toward the sun. */
-function flowerGeometry() {
-  const parts: BufferGeometry[] = [part(new CylinderGeometry(0.017, 0.028, HEIGHT, 7).translate(0, HEIGHT / 2, 0), '#3d7424')]
+/** A folded, tapered leaf with a midrib and a tip that curls away from the stem. */
+function leaf(length: number, width: number, curl: number, color: string) {
+  const points: number[] = []
+  const index: number[] = []
+  for (let row = 0; row <= 7; row++) {
+    const t = row / 7
+    const radius = width * Math.pow(Math.sin(Math.PI * t), 0.72) * (1.15 - 0.38 * t)
+    for (let k = -1; k <= 1; k++) points.push(k * radius, t * length, Math.abs(k) * radius * 0.34 + curl * t * t)
+    if (row === 7) break
+    for (const a of [row * 3, row * 3 + 1]) index.push(a, a + 1, a + 3, a + 3, a + 1, a + 4)
+  }
+  const blade = new BufferGeometry()
+  blade.setAttribute('position', new Float32BufferAttribute(points, 3))
+  blade.setIndex(index)
+  blade.computeVertexNormals()
+  return part(blade, color)
+}
 
-  const leafAt = [
-    [0.55, 0.3, 0.6],
-    [0.95, 2.4, 0.5],
-    [1.35, 4.3, 0.42],
-  ]
-  for (const [y, turn, size] of leafAt) {
-    const leaf = new SphereGeometry(1, 8, 5)
-    leaf.scale(0.17 * size * 1.6, 0.012, 0.09 * size * 1.6)
-    leaf.translate(0.15 * size * 1.6, 0, 0)
-    leaf.rotateZ(-0.35)
-    leaf.rotateY(turn)
-    leaf.translate(0, y, 0)
-    parts.push(part(leaf, '#4b8a2b'))
+function flowerGeometry() {
+  const parts: BufferGeometry[] = [part(new CylinderGeometry(0.012, 0.021, HEIGHT, 9).translate(0, HEIGHT / 2, 0), '#527124')]
+  for (let n = 0; n < 8; n++) {
+    const size = 0.48 - n * 0.036
+    const blade = leaf(size, size * 0.29, 0.17, n % 2 ? '#497126' : '#587c2b')
+    blade.rotateX(1.27 + 0.17 * Math.sin(n))
+    blade.rotateY(n * 2.39996)
+    blade.translate(0, 0.36 + n * 0.203, 0)
+    parts.push(blade)
   }
 
-  // The head is built facing +z, then turned to the sun.
-  const head: BufferGeometry[] = []
-  head.push(part(new CylinderGeometry(0.2, 0.15, 0.06, 18).rotateX(Math.PI / 2).translate(0, 0, -0.03), '#47802a'))
-  const disc = new SphereGeometry(0.16, 18, 8, 0, Math.PI * 2, 0, Math.PI / 2)
-  disc.rotateX(Math.PI / 2)
-  disc.scale(1, 1, 0.35)
-  head.push(part(disc, '#3a2210'))
-  const petals = 24
-  for (let p = 0; p < petals; p++) {
-    const petal = new SphereGeometry(1, 6, 4)
-    petal.scale(0.045, 0.11, 0.01)
-    petal.translate(0, 0.24 + (p % 2) * 0.02, 0.005 - (p % 2) * 0.01)
-    petal.rotateZ((p / petals) * Math.PI * 2)
-    head.push(part(petal, p % 2 ? '#f2b415' : '#ffd23a'))
+  const head: BufferGeometry[] = [part(new SphereGeometry(0.153, 26, 12).scale(1, 1, 0.39), '#4e3016')]
+  for (let n = 0; n < 46; n++) {
+    const petal = leaf(0.161 + 0.024 * Math.sin(n * 17), 0.023 + 0.005 * Math.sin(n * 4), 0.046 * Math.sin(n * 3.1) - 0.02, n % 2 ? '#f2a007' : '#ffbd10')
+    petal.translate(0, 0.115, n % 2 ? 0.01 : -0.001)
+    petal.rotateZ(n * 2.39996)
+    head.push(petal)
+  }
+  // Opposing spirals of florets around the seed disc.
+  for (let n = 0; n < 293; n++) {
+    const r = Math.sqrt((n + 0.5) / 293)
+    const a = n * 2.39996
+    const seed = new OctahedronGeometry(0.009)
+    seed.scale(1, 1, 1.26)
+    seed.translate(Math.cos(a) * r * 0.152, Math.sin(a) * r * 0.152, 0.06 * Math.sqrt(1 - r * r))
+    head.push(part(seed, r > 0.88 ? '#a56310' : n % 3 ? '#392010' : '#67411e'))
   }
   const headGeometry = mergeGeometries(head)
   if (!headGeometry) throw new Error('Sunflower head failed to build')
@@ -96,23 +107,21 @@ function flowerGeometry() {
 
   const merged = mergeGeometries(parts)
   if (!merged) throw new Error('Sunflower failed to build')
-  merged.computeVertexNormals()
   return merged
 }
 
 /** Sways the flowers in the same wind as the grass. */
 function swayMaterial(uTime: { value: number }) {
-  const material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.75 })
+  const material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.79, side: DoubleSide })
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uTime
     shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nuniform float uTime;').replace(
       '#include <begin_vertex>',
       /* glsl */ `#include <begin_vertex>
-      #ifdef USE_INSTANCING
-        float swayPhase = uTime * 1.3 + instanceMatrix[3].x * 0.37 + instanceMatrix[3].z * 0.23;
+        float swayPhase = uTime * 1.3 + modelMatrix[3].x * 0.37 + modelMatrix[3].z * 0.23;
         float sway = (sin(swayPhase) * 0.6 + sin(swayPhase * 2.3 + 1.7) * 0.25) * 0.05 * pow(max(position.y, 0.0) / ${HEIGHT.toFixed(2)}, 2.0);
         transformed.xz += vec2(${WIND_DIR.x}, ${WIND_DIR.z}) * sway;
-      #endif`,
+      `
     )
   }
   return material
@@ -124,10 +133,12 @@ function swayMaterial(uTime: { value: number }) {
  */
 export function createSunflowers(field: Field, saved: Vec2[] | null, random = Math.random) {
   const uTime = { value: 0 }
-  const mesh = new InstancedMesh(flowerGeometry(), swayMaterial(uTime), MAX + 4)
-  mesh.instanceMatrix.setUsage(DynamicDrawUsage)
-  mesh.frustumCulled = false
-  mesh.count = 0
+  // Cull individual blooms in both the camera and sun views. Each head has 293 raised seeds.
+  const geometry = flowerGeometry()
+  geometry.computeBoundingSphere()
+  geometry.boundingSphere!.radius += 0.07 // wind at the petal tips
+  const material = swayMaterial(uTime)
+  const mesh = new Group()
 
   const flowers: Flower[] = []
   let sinceSprout = 0
@@ -148,6 +159,11 @@ export function createSunflowers(field: Field, saved: Vec2[] | null, random = Ma
 
   const plant = (at: Vec2, grown: number) => {
     flowers.push({ ...at, grown, cutAt: null, fallYaw: random() * Math.PI * 2 })
+    if (mesh.children.length < flowers.length) {
+      const stem = new Mesh(geometry, material)
+      stem.castShadow = stem.receiveShadow = true
+      mesh.add(stem)
+    }
     dirty = true
   }
 
@@ -158,8 +174,6 @@ export function createSunflowers(field: Field, saved: Vec2[] | null, random = Ma
       if (at) plant(at, 1)
     }
 
-  const matrix = new Matrix4()
-  const dummy = new Object3D()
   const tip = new Quaternion()
   const axis = new Vector3()
 
@@ -205,24 +219,22 @@ export function createSunflowers(field: Field, saved: Vec2[] | null, random = Ma
       if (!dirty) return
       dirty = false
 
+      for (let k = 0; k < mesh.children.length; k++) mesh.children[k].visible = k < flowers.length
       flowers.forEach((f, k) => {
+        const stem = mesh.children[k]
         const s = 0.25 + 0.75 * f.grown
-        dummy.position.set(f.x, 0, f.z)
-        dummy.quaternion.identity()
-        dummy.scale.setScalar(s)
+        stem.position.set(f.x, 0, f.z)
+        stem.quaternion.identity()
+        stem.scale.setScalar(s)
         if (f.cutAt !== null) {
           // Tips over from the cut, then sinks into the grass.
           const p = Math.min(1, (time - f.cutAt) / FALL_SECONDS)
           axis.set(Math.cos(f.fallYaw), 0, Math.sin(f.fallYaw))
-          dummy.quaternion.copy(tip.setFromAxisAngle(axis, Math.min(1, p * 1.6) ** 2 * 1.45))
-          dummy.position.y = 0.05 - Math.max(0, p - 0.6) * 0.6
-          dummy.scale.setScalar(s * (1 - Math.max(0, p - 0.75) * 3))
+          stem.quaternion.copy(tip.setFromAxisAngle(axis, Math.min(1, p * 1.6) ** 2 * 1.45))
+          stem.position.y = 0.05 - Math.max(0, p - 0.6) * 0.6
+          stem.scale.setScalar(s * (1 - Math.max(0, p - 0.75) * 3))
         }
-        dummy.updateMatrix()
-        mesh.setMatrixAt(k, matrix.copy(dummy.matrix))
       })
-      mesh.count = flowers.length
-      mesh.instanceMatrix.needsUpdate = true
     },
     /** A seedling at `at`, unless the meadow already has as many flowers as it holds. Returns whether it was planted. */
     plantAt(at: Vec2) {

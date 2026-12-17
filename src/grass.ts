@@ -1,4 +1,9 @@
 import {
+  Box3,
+  Frustum,
+  Matrix4,
+  Vector4,
+  type Camera,
   BufferGeometry,
   DataTexture,
   DoubleSide,
@@ -19,7 +24,13 @@ import {
 import {
   BLADE_COUNT,
   BLADE_SEGMENTS,
+  SIDE_SEGMENTS,
+  TUFT_LEAVES,
+  SEED_STALK,
+  BLOOM_STALK,
+  MAX_LEAN,
   cellCoord,
+  CELL,
   CELLS,
   CELLS_PER_CHUNK,
   CHUNK,
@@ -38,7 +49,7 @@ import {
   type Growth,
   type Vec2,
 } from './field'
-import { lightUniforms } from './light'
+import { SUN_DIR, cloudShade, lightUniforms, shadowFragment, shadowVertex } from './light'
 import { createRing } from './ring'
 import { UFO_GRASS } from './tools'
 
@@ -75,10 +86,10 @@ const STUB_FADE = [5, 8] as const
  * game, so past 70 m only one blade in twenty is drawn, four and a half times as wide.
  */
 const LODS = [
-  { segments: BLADE_SEGMENTS, upTo: 9, share: 1, widen: 1 },
-  { segments: 3, upTo: 30, share: 0.75, widen: 1.15 },
-  { segments: 2, upTo: 70, share: 0.3, widen: 1.8 },
-  { segments: 1, upTo: Infinity, share: 0.05, widen: 4.5 },
+  { segments: BLADE_SEGMENTS, upTo: 8, share: 1, widen: 1, leaves: TUFT_LEAVES },
+  { segments: 3, upTo: 26, share: 0.73, widen: 1.3, leaves: 2 },
+  { segments: 2, upTo: 70, share: 0.3, widen: 1.9, leaves: 1 },
+  { segments: 1, upTo: Infinity, share: 0.05, widen: 4.5, leaves: 1 },
 ] as const
 
 const glslFloat = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${v}`)
@@ -91,6 +102,7 @@ const bladeCommon = /* glsl */ `
   #define PUSHERS ${PUSHERS}
   const vec2 WIND_DIR = vec2(${glslFloat(WIND_DIR.x)}, ${glslFloat(WIND_DIR.z)});
 
+  ${shadowVertex}
   uniform float uTime;
   uniform vec4 uPushers[PUSHERS]; // x, z, radius, strength: you, the mower deck and the robots
   uniform sampler2D uDensity;
@@ -99,25 +111,52 @@ const bladeCommon = /* glsl */ `
 
   attribute vec3 aBase;  // x, z, yaw
   attribute vec4 aShape; // height, width, bend, tint
+  #ifdef DEPTH_PASS
+    uniform vec4 uReceivers[4];
+    // Clip only if both a tuft and its entire projected shadow miss a side of the view.
+    bool castsIntoView(vec2 root,float height,float reach){
+      vec4 top=vec4(root.x,height,root.y,1.0);
+      for(int i=0;i<4;i++) if(dot(top,uReceivers[i]) < -reach) return false;
+      return true;
+    }
+  #endif
+  attribute float aPushed; // One flag for every blade in the chunk.
 
   varying vec3 vWorldPos;
   varying vec3 vNormal;
   varying float vT;
-  varying float vTint;
-  varying float vPatch;
+  varying vec2 vLeaf; // across the blade, type of flower head
+  flat varying float vTint;
+  flat varying vec4 vSeason; // tint blend, straw, dry tip and ripe husk at this root
   varying float vAO;
-  varying float vDry;
-  varying float vShade;
-  varying float vHighlight;
-  varying float vAlien;
+  flat varying float vDry;
+  flat varying float vShade;
+  flat varying float vHighlight;
+  flat varying float vAlien;
+
+  // Chunk bounds overlap the edges of the camera and sun frusta. Test one sphere per
+  // root before building a strip. All its vertices must take the same branch.
+  bool outsideView(vec3 center, float radius) {
+    vec4 clip = projectionMatrix * (viewMatrix * vec4(center, 1.0));
+    vec2 scale = vec2(projectionMatrix[0].x, projectionMatrix[1].y);
+    vec2 perspective = abs(projectionMatrix[2].xy) + abs(projectionMatrix[2].w);
+    vec2 margin = radius * sqrt(scale*scale + perspective*perspective);
+    return any(greaterThan(abs(clip.xy), clip.w + margin));
+  }
 
   float bladeTaper(float t) {
     return sqrt(clamp((1.0 - t) * 2.2, 0.0, 1.0));
   }
 
+  float droopAt(float bend) {
+    return smoothstep(0.32,0.73,bend)*0.46;
+  }
+
   vec2 pushAway(vec2 base, vec2 from, float radius, float strength) {
     vec2 d = base - from;
-    float dist = max(length(d), 1e-4);
+    float d2 = dot(d,d);
+    if (d2 >= radius*radius) return vec2(0.0);
+    float dist = max(sqrt(d2), 1e-4);
     return d / dist * (1.0 - smoothstep(0.0, radius, dist)) * strength;
   }
 
@@ -125,8 +164,13 @@ const bladeCommon = /* glsl */ `
     float gust = 0.55 + 0.45 * sin(uTime * 0.55 - dot(base, WIND_DIR) * 0.22);
     float phase = uTime * 1.7 + base.x * 0.37 + base.y * 0.23;
     float sway = sin(phase) * 0.6 + sin(phase * 2.3 + 1.7) * 0.25;
-    vec2 lean = WIND_DIR * gust * (0.07 + 0.06 * sway);
-    for (int p = 0; p < PUSHERS; p++) lean += pushAway(base, uPushers[p].xy, uPushers[p].z, uPushers[p].w);
+    float ripple = sin(uTime * 2.45 - base.x * 1.91 + base.y * 0.46);
+    vec2 lean = WIND_DIR * gust * (0.128 + 0.076 * sway + 0.044 * ripple);
+    if (aPushed > 0.0) {
+      for (int p = 0; p < PUSHERS; p++) {
+        if (uPushers[p].w != 0.0) lean += pushAway(base, uPushers[p].xy, uPushers[p].z, uPushers[p].w);
+      }
+    }
     return lean;
   }
 
@@ -135,15 +179,14 @@ const bladeCommon = /* glsl */ `
     return texture2D(uDensity, (p + uDensityRect.x) * uDensityRect.y).r;
   }
 
-  // Cloud shadows drifting across the meadow. 1 in sunlight.
-  float cloudShade(vec2 p) {
-    float c = texture2D(uNoise, p * 0.0035 + uTime * vec2(0.0021, 0.0008)).r;
-    return mix(1.0, 0.55, smoothstep(0.52, 0.74, c));
-  }
+  ${cloudShade}
 
-  // Large patches of yellower and deeper green.
-  float meadowPatch(vec2 p) {
-    return texture2D(uNoise, p * 0.006).g;
+  // Seasonal colour weights are constant along each leaf, down to the finest ribs.
+  vec4 season(vec2 p, float tint) {
+    float patchiness=0.58*texture2D(uNoise,p*0.006).g+0.42*texture2D(uNoise,p*0.019).b;
+    return vec4(smoothstep(0.24,0.76,patchiness),smoothstep(0.92,1.0,tint),
+                smoothstep(0.52,0.8,patchiness+0.11*tint),
+                smoothstep(0.23,0.75,patchiness*0.52+fract(tint*27.3)*0.48));
   }
 `
 
@@ -152,50 +195,104 @@ const bladeFragment = /* glsl */ `
   uniform vec3 uSunColor;
   uniform vec3 uSkyColor;
   uniform vec3 uGroundColor;
+  uniform float uEvening;
+  uniform float uDaylight;
 
   varying vec3 vWorldPos;
   varying vec3 vNormal;
   varying float vT;
-  varying float vTint;
-  varying float vPatch;
+  varying vec2 vLeaf; // across the blade, type of flower head
+  flat varying float vTint;
+  flat varying vec4 vSeason; // tint blend, straw, dry tip and ripe husk at this root
   varying float vAO;
-  varying float vDry;
-  varying float vShade;
-  varying float vHighlight;
-  varying float vAlien;
+  flat varying float vDry;
+  flat varying float vShade;
+  flat varying float vHighlight;
+  flat varying float vAlien;
 
   #include <fog_pars_fragment>
+  ${shadowFragment}
 
   void main() {
-    vec3 V = normalize(cameraPosition - vWorldPos);
+    float transmission = 0.12+0.88*sunlight();
+    vec3 toEye = cameraPosition - vWorldPos;
+    float eyeDistance = length(toEye);
+    vec3 V = toEye / eyeDistance;
     vec3 N = normalize(vNormal);
     N = faceforward(N, -V, N);
 
-    vec3 root = vec3(0.025, 0.06, 0.01);
-    vec3 mid = vec3(0.06, 0.19, 0.022);
-    vec3 tip = vec3(0.22, 0.33, 0.06);
-    vec3 albedo = mix(root, mid, smoothstep(0.0, 0.4, vT));
-    albedo = mix(albedo, tip, smoothstep(0.45, 1.0, vT));
-    albedo *= mix(0.8, 1.15, vTint);
-    // Meadow patches: some stretches sun-bleached, some lush.
-    albedo = mix(albedo, albedo * vec3(1.3, 1.1, 0.5), smoothstep(0.55, 0.85, vPatch) * 0.8);
-    albedo = mix(albedo, albedo * vec3(0.75, 1.0, 0.9), smoothstep(0.45, 0.15, vPatch) * 0.7);
-    albedo = mix(albedo, albedo * vec3(1.35, 1.12, 0.55), smoothstep(0.75, 1.0, vTint));
-    albedo = mix(albedo, vec3(0.36, 0.30, 0.13), vDry);
-    // Beamed by a UFO: deep violet at the root to bright lilac at the tip.
-    albedo = mix(albedo, mix(vec3(0.1, 0.02, 0.18), vec3(0.62, 0.26, 0.95), smoothstep(0.0, 1.0, vT)), vAlien);
+    // With MSAA a pixel centre can be outside a narrow triangle. Bound the edge highlight.
+    float side = min(abs(vLeaf.x), 1.0);
+    float vein = 1.0-smoothstep(0.0,0.092,side);
+    float rib = smoothstep(0.0,0.25,side)*(1.0-smoothstep(0.25,0.88,side));
+    #ifdef HEAD
+      float petalWidth = fwidth(vLeaf.y);
+    #endif
+    float grain = sin(vLeaf.x*30.0+vTint*37.0+vT*3.0) * (1.0-smoothstep(0.02,0.32,fwidth(vLeaf.x)));
+    float fresh = smoothstep(0.0,0.66,vT);
+    vec3 albedo = mix(vec3(0.041,0.087,0.013),vec3(0.103,0.213,0.036),fresh);
+    // Cool young leaves, deeper olive clumps and patches of dried tips.
+    albedo *= mix(vec3(0.44,0.79,1.34),vec3(1.72,1.16,0.63),vSeason.x);
+    albedo *= 0.59+0.68*vTint;
+    float straw = vSeason.y*smoothstep(0.18,0.83,vT);
+    float dryTip=smoothstep(0.83,0.99,vT)*vSeason.z;
+    straw=max(straw,0.78*dryTip);
+    albedo = mix(albedo,vec3(0.50,0.365,0.137),max(straw,vDry));
+    // Green seed heads ripen in patches. Shade the husks where they clasp the stalk.
+    float ripe = vSeason.w;
+    vec3 husk = mix(vec3(0.214,0.245,0.047),vec3(0.55,0.342,0.112),ripe);
+    #ifndef HEAD
+      albedo = mix(albedo,husk,vLeaf.y*smoothstep(0.79,0.88,vT));
+    #else
+    if (vLeaf.y < -0.5) {
+      float tip = -vLeaf.y-1.0;
+      husk *= (0.44+0.93*smoothstep(0.03,0.55,tip))*(0.78+side*0.49);
+      albedo = mix(husk,husk*vec3(1.48,1.37,1.34),smoothstep(0.67,1.0,tip));
+    } else {
+      // Pale daisies, poppies and cornflowers with a raised centre and radiating veins.
+      float edge = min(1.0,abs(vLeaf.y-3.0));
+      float radial = clamp(vLeaf.x,0.0,1.0);
+      bool poppy = vTint>0.983 && vTint<=0.994;
+      vec3 petals = poppy ? vec3(0.61,0.041,0.017) : vec3(0.89,0.835,0.704);
+      if(vTint>0.994) petals=vec3(0.142,0.178,0.627);
+      float veins = sin(27.0*edge+radial*3.0)*(1.0-smoothstep(0.025,0.26,petalWidth));
+      petals *= (0.72+0.52*radial)*(1.0-0.24*edge+0.12*veins);
+      vec3 pollen = poppy ? vec3(0.058,0.025,0.013) : vec3(0.67,0.31,0.009);
+      pollen *= 0.67+0.51*sin(32.0*radial+edge*8.0);
+      albedo = mix(pollen,petals,smoothstep(0.23,0.33,radial));
+    }
+    #endif
+    float side2 = side*side;
+    albedo *= 0.95 + 0.25*vein - 0.09*rib + 0.066*grain + 0.18*side2*side2*side2;
+    albedo = mix(albedo, mix(vec3(0.1,0.02,0.18), vec3(0.62,0.26,0.95),vT),vAlien);
 
-    float ndl = dot(N, uSunDir);
-    float diffuse = max(ndl, 0.0);
-    // Sun shining through the blade from behind.
-    float through = max(-ndl, 0.0) * pow(max(dot(-V, uSunDir), 0.0), 2.0) * 0.9 + max(-ndl, 0.0) * 0.25;
-    vec3 ambient = mix(uGroundColor, uSkyColor, N.y * 0.5 + 0.5);
-    vec3 H = normalize(uSunDir + V);
-    float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.18 * (1.0 - vDry);
+    float ndl = dot(N,uSunDir);
+    float forward=max(dot(-V,uSunDir),0.0);
+    float lobe=forward*forward;
+    lobe*=lobe;
+    float through = max(-ndl,0.0)*(0.46+1.17*lobe);
+    vec3 ambient = mix(uGroundColor,uSkyColor,0.61+N.y*0.39);
+    vec3 H = normalize(uSunDir+V);
+    float nh = max(dot(N,H),0.0);
+    // The tight reflection and broad sheen use the same half-vector powers.
+    float nh2 = nh*nh;
+    float nh4 = nh2*nh2;
+    float nh9 = nh4*nh4*nh;
+    float nh18 = nh9*nh9;
+    float spec = nh18*nh18*nh2*0.031*(1.0-vDry);
+    float sheen = nh9*(0.008+0.004*grain);
+    spec += sheen*(1.0-straw)*(1.0-vDry);
+    // Distant grass loses its individual shadows. Approximate the same canopy farther out.
+    float distant = smoothstep(5.5, 14.0, distance(cameraPosition.xz,vWorldPos.xz));
+    float cover = mix(0.42,0.84,smoothstep(0.24,1.42,vWorldPos.y));
 
-    vec3 sun = uSunColor * vShade * vAO;
-    vec3 color = albedo * (ambient * vAO + sun * (diffuse + through * vec3(1.0, 1.15, 0.55)));
-    color += sun * spec;
+    vec3 sun = uSunColor*vShade*transmission*mix(1.0,cover,distant);
+    vec3 color = albedo*(ambient*(0.14+0.86*vAO)+sun*(0.105+max(ndl,0.0)*0.79+through*vec3(1.39,1.12,0.55))*vAO);
+    color += (sun*spec + albedo*localLight(vWorldPos,N,eyeDistance))*vAO;
+    // Low sunlight scatters along the tops of the grass, strongest looking into the sun.
+    float haze = lobe*forward*uEvening*uDaylight;
+    float depth = smoothstep(0.0, 27.0, eyeDistance);
+    color += (0.001+0.015*haze)*depth*uSunColor;
     color = mix(color, vec3(1.3, 1.15, 0.55), vHighlight * 0.35);
     // A faint glow of their own, so they show at night.
     color += vec3(0.3, 0.06, 0.5) * vAlien * vT * 0.45;
@@ -212,6 +309,7 @@ const standingVertex = /* glsl */ `
   attribute float aGrowth; // 0 cut down to a stub, 1 full height, between: growing back
   attribute float aAlien;  // 0 ordinary grass, 1 turned purple and tall by a UFO
   uniform float uWiden;
+  uniform vec2 uEye; // The light camera must draw the same widths as the player sees.
   uniform vec3 uHighlight; // x, z, radius: blades rooted inside glow
 
   #include <fog_pars_vertex>
@@ -223,31 +321,119 @@ const standingVertex = /* glsl */ `
     // A cut blade collapses every row above the stub onto the cut line: a flat-topped stub.
     float t = min(position.y, mix(STUB / h, 1.0, standing));
     vec2 base = aBase.xy;
-    float yaw = aBase.z;
+    // Each cell is one cuttable plant. The middle leaf follows the CPU picking curve exactly.
+    float leaf = max(position.z,0.0);
+    float extra = step(0.5,leaf);
+    float r = fract(aShape.w*17.53+leaf*0.38197);
+    float dist = distance(base,uEye);
+    float seed = (1.0-extra)*step(${glslFloat(SEED_STALK)},aShape.w)*standing;
+    // Bound the entire tuft, including a bent alien stalk, seed heads and leaf widths.
+    float halfHeight = 0.5 * mix(STUB, h, standing);
+    // Away from pushers the wind alone adds at most 0.24 to the natural bend.
+    float maxReach = aPushed > 0.0 ? ${glslFloat(MAX_LEAN)} : min(${glslFloat(MAX_LEAN)},h*(mix(aShape.z,0.86,extra)+0.24));
+    float reach = maxReach*standing+0.23;
+    float radius = length(vec2(reach, halfHeight + 0.12));
+    #ifdef DEPTH_PASS
+      if (!castsIntoView(base,halfHeight*2.0+0.12,reach)) {
+        gl_Position = vec4(0.0,0.0,0.0,1.0);
+        return;
+      }
+    #endif
+    // Leaves that have faded to zero width cannot cover a pixel in either pass.
+    if ((standing < 0.5 && (dist >= ${glslFloat(STUB_FADE[1])} || position.z < 0.0)) ||
+        (leaf > 0.5 && dist >= (leaf > 1.5 ? 8.0 : 25.0)) ||
+        (position.z < 0.0 && dist >= 19.0) ||
+        outsideView(vec3(base.x,halfHeight,base.y),radius)) {
+      gl_Position = vec4(0.0,0.0,0.0,1.0);
+      return;
+    }
+    bool flower = aShape.w > ${glslFloat(BLOOM_STALK)} && position.z < 0.0;
+    if (flower) t = 0.985;
+    float yaw = aBase.z + leaf*2.39996;
     vec2 fwd = vec2(sin(yaw), cos(yaw));
     vec3 right = vec3(cos(yaw), 0.0, -sin(yaw));
 
-    vec2 k = (fwd * aShape.z + bladeLean(base)) * standing;
+    h *= mix(1.0,0.41+r*0.51,extra*standing);
+    float bend = min(0.86,aShape.z+extra*(0.15+0.36*fract(r*3.41)));
+    float droop = droopAt(mix(aShape.z,bend,0.35))*standing;
+    vec2 k = (fwd*bend + bladeLean(base)) * standing;
+    k *= ${glslFloat(MAX_LEAN)} / max(${glslFloat(MAX_LEAN)},length(k)*h);
+    base += fwd * (leaf * 0.013);
     float w = t * t * h;
-    vec3 center = vec3(base.x + k.x * w, t * h, base.y + k.y * w);
-    float stub = 0.6 * (1.0 - smoothstep(${glslFloat(STUB_FADE[0])}, ${glslFloat(STUB_FADE[1])}, distance(base, cameraPosition.xz)));
+    vec3 center = vec3(base.x + k.x * w, t * h - droop*t*t*w, base.y + k.y * w);
+    center.xz += fwd * (1.0-standing) * t*h * (0.2+0.61*r);
+    float stub = (0.25 + 0.19*r) * (1.0 - smoothstep(${glslFloat(STUB_FADE[0])}, ${glslFloat(STUB_FADE[1])}, dist));
     float halfWidth = 0.5 * aShape.y * uWiden * bladeTaper(t) * mix(stub, 1.0, standing);
-    vec3 p = center + right * position.x * halfWidth;
+    float close = 1.0-smoothstep(7.5,19.0,dist);
+    float width = mix(0.79,0.34+0.24*droop,close);
+    if (leaf > 0.5) width = (0.14+0.21*r)*(1.0-smoothstep(leaf>1.5 ? 6.8 : 14.0,leaf>1.5 ? 8.0 : 25.0,dist));
+    if (seed > 0.5) width = mix(width,0.104+0.28*smoothstep(0.78,0.89,t),close);
+    // A curled edge catches a thin rim of sunlight as the leaf twists toward its tip.
+    float twist = (r - 0.5) * 2.1 * t * t;
+    vec3 across = vec3(cos(yaw+twist), 0.0, -sin(yaw+twist));
+    vec3 p = center + across * position.x * halfWidth * width;
+    vLeaf = vec2(position.x,seed);
+    // The head batch shares the same bend and wind as the stalk.
+    #if defined(HEAD) || defined(DEPTH_PASS)
+    if (position.z < 0.0) {
+      float branch = -position.z;
+      // Alternate petals close up as the second level takes over with four wider petals.
+      float sparse=smoothstep(5.5,8.0,dist);
+      float head = seed * (1.0-smoothstep(11.0,19.0,dist)) * min(1.0,h*1.35);
+      head *= mix(1.0,mod(branch,2.0),sparse);
+      float tip = step(1.5,position.x);
+      float side = position.x-2.0*tip;
+      float reach = tip + abs(side)*0.82;
+      vec3 offset;
+      if (flower) {
+        float curl=fract(branch*0.728+217.8*aShape.w);
+        float tilt=0.15+0.66*fract(171.9*aShape.w);
+        float flare=(aShape.w>0.983 && aShape.w<=0.994) ? 0.48 : 0.35;
+        if (abs(side)>0.0 && abs(side)<0.6) reach=0.29;
+        float angle=abs(side)<0.6 ? 0.396*sign(side) : side*flare;
+        float a=yaw+branch*0.785398+angle*(1.0+sparse);
+        float radius=reach*(0.036+0.014*curl);
+        float cup = 0.006*(1.0-smoothstep(0.0,0.38,reach)) + 0.011*reach*reach*curl;
+        float fold = 0.004*side*side - 0.005*tip;
+        offset=vec3(cos(a)*radius,radius*tilt*cos(a-yaw)+cup+fold,sin(a)*radius);
+        vLeaf = vec2(reach,3.0+side);
+      } else {
+        // Vary the spread from a tight spike to a loose panicle, with staggered awns.
+        float spread=fract(aShape.w*65.917);
+        float angle=yaw+branch*(2.67+0.47*spread);
+        float scale=(0.047-branch*0.003)*(0.29+0.81*spread);
+        float u=tip+0.56*abs(side);
+        vec3 axis=vec3(cos(angle),0.0,-sin(angle));
+        offset=axis*scale*u + right*side*(0.0031+0.003*r)*(1.0+sparse);
+        offset.y=u*(0.021*sin(branch*7.31+41.0*r)-0.033*spread);
+        vLeaf = vec2(side,-1.0-u);
+      }
+      p = center + head * offset;
+    }
 
-    vec3 tangent = vec3(2.0 * k.x * t * h, h, 2.0 * k.y * t * h);
-    vNormal = normalize(normalize(cross(right, tangent)) + right * position.x * 0.45);
+    #endif
+    vec3 tangent = vec3(2.0 * k.x * t, 1.0-4.0*droop*t*t*t, 2.0 * k.y * t);
+    vNormal = normalize(normalize(cross(across, tangent)) + across * vLeaf.x * 0.55);
 
+    #ifdef HEAD
+    if (flower) {
+      vec3 petal = vec3(cos(yaw),0.0,sin(yaw));
+      vNormal = normalize(vec3(0.0,1.0,0.0)-petal*0.44-10.0*(p-center));
+    }
+    #endif
     float density = grassDensity(base);
-    vAO = mix(mix(0.85, 0.2, density), 1.0, smoothstep(0.0, 1.3, p.y));
+    vAO = mix(mix(0.91, 0.34, density), 1.0, smoothstep(0.0, 1.3, p.y));
     // Stubs show the paler inside of the stem rather than the dark root.
-    vT = standing > 0.5 ? t : 0.6;
-    vTint = aShape.w;
-    vPatch = meadowPatch(base);
+    vT = standing > 0.5 ? t : 0.22+0.21*r;
+    vTint = mix(aShape.w,r,extra);
+    vSeason = season(base,vTint);
+    vAO *= mix(0.73,1.0,0.25+0.75*r);
     vDry = 0.0;
     vShade = cloudShade(base);
-    vHighlight = distance(base, uHighlight.xy) < uHighlight.z ? standing : 0.0;
+    vHighlight = distance(aBase.xy, uHighlight.xy) < uHighlight.z ? standing : 0.0;
     vAlien = aAlien * standing;
     vWorldPos = p;
+    shadowAt(p);
 
     vec4 mvPosition = viewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mvPosition;
@@ -270,13 +456,18 @@ const clippingVertex = /* glsl */ `
   }
 
   void main() {
+    float age = uTime - aFall.x;
+    // At rest the clipping fits inside a sphere the length of the original blade.
+    if (age >= LIFE + 20.0 || (age >= FALL_TIME && outsideView(vec3(aBase.x,0.0,aBase.y),aShape.x+0.1))) {
+      gl_Position = vec4(0.0,0.0,0.0,1.0);
+      return;
+    }
     float len = aShape.x - STUB;
     float t = position.y;
     float yaw = aBase.z;
     vec3 fwd = vec3(sin(yaw), 0.0, cos(yaw));
     vec3 right = vec3(cos(yaw), 0.0, -sin(yaw));
 
-    float age = uTime - aFall.x;
     float p = clamp(age / FALL_TIME, 0.0, 1.0);
     float fall = p * p;
     // Topples forward like a pole, then settles with a small bounce.
@@ -287,9 +478,11 @@ const clippingVertex = /* glsl */ `
     float sink = smoothstep(LIFE, LIFE + 20.0, age);
 
     float w = t * t * len;
-    float halfWidth = 0.5 * aShape.y * bladeTaper(t) * (1.0 - sink);
-    vec3 local = vec3(0.0, t * len, 0.0) + k * w + right * position.x * halfWidth;
-    vec3 tangent = vec3(0.0, len, 0.0) + k * 2.0 * t * len;
+    vLeaf = vec2(position.x,0.0);
+    float halfWidth = 0.21 * aShape.y * bladeTaper(t) * (1.0 - sink);
+    float droop=droopAt(abs(aShape.z))*(1.0-fall);
+    vec3 local = vec3(0.0, t * len - droop*t*t*w, 0.0) + k * w + right * position.x * halfWidth;
+    vec3 tangent = vec3(0.0, 1.0-4.0*droop*t*t*t, 0.0) + k * 2.0 * t;
     vec3 normal = normalize(normalize(cross(right, tangent)) + right * position.x * 0.45);
 
     vec3 base = vec3(aBase.x, mix(STUB, aFall.y, fall) - sink * 0.04, aBase.y);
@@ -300,12 +493,13 @@ const clippingVertex = /* glsl */ `
     vAO = mix(standingAO, 0.8, fall);
     vT = t;
     vTint = aShape.w;
-    vPatch = meadowPatch(aBase.xy);
+    vSeason = season(aBase.xy,vTint);
     vDry = smoothstep(4.0, 90.0, age) * 0.85;
     vShade = cloudShade(aBase.xy);
     vHighlight = 0.0;
     vAlien = 0.0;
     vWorldPos = p3;
+    shadowAt(p3);
 
     vec4 mvPosition = viewMatrix * vec4(p3, 1.0);
     gl_Position = projectionMatrix * mvPosition;
@@ -313,26 +507,101 @@ const clippingVertex = /* glsl */ `
   }
 `
 
-/** One blade as a strip: two vertices per row, a single vertex at the tip. x is the side (-1, 0, 1), y the height fraction. */
-function createBladeGeometry(segments: number) {
+/** Each leaf is a tapered strip. The third component identifies its position in the tuft. */
+function createBladeGeometry(segments: number, leaves = 1, start = 0) {
   const positions: number[] = []
-  for (let r = 0; r < segments; r++) {
-    const t = r / segments
-    positions.push(-1, t, 0, 1, t, 0)
-  }
-  positions.push(0, 1, 0)
   const index: number[] = []
-  for (let r = 0; r < segments - 1; r++) {
-    const a = r * 2
-    index.push(a, a + 1, a + 3, a, a + 3, a + 2)
+  for (let leaf = start; leaf < leaves; leaf++) {
+    const rows = leaf ? Math.min(segments, SIDE_SEGMENTS) : segments
+    for (let r = 0; r < rows; r++) {
+      const a = positions.length / 3
+      positions.push(-1, r / rows, leaf, 1, r / rows, leaf)
+      if (r + 1 < rows) index.push(a, a + 1, a + 3, a, a + 3, a + 2)
+      else index.push(a, a + 1, a + 2)
+    }
+    positions.push(0, 1, leaf)
   }
-  const last = (segments - 1) * 2
-  index.push(last, last + 1, last + 2)
 
   const geometry = new BufferGeometry()
   geometry.setAttribute('position', new Float32BufferAttribute(positions, 3))
   geometry.setIndex(index)
   return geometry
+}
+
+/** A fan of cupped petals or a staggered set of seed husks. */
+function createHeadGeometry(near: boolean) {
+  const positions: number[] = []
+  const index: number[] = []
+  for (let n = 1; n <= 8; n += near ? 1 : 2) {
+    const t = 0.755 + n * 0.021
+    const a = positions.length / 3
+    positions.push(0, t, -n, -1, t + 0.035, -n, 2, t + 0.074, -n, 1, t + 0.035, -n)
+    if (near) {
+      positions.push(-0.51, t + 0.011, -n, 0.51, t + 0.011, -n)
+      index.push(a, a + 4, a + 5, a + 4, a + 1, a + 5, a + 5, a + 1, a + 3, a + 1, a + 2, a + 3)
+    } else {
+      index.push(a, a + 1, a + 2, a, a + 2, a + 3)
+    }
+  }
+  const geometry = new BufferGeometry()
+  geometry.setAttribute('position', new Float32BufferAttribute(positions, 3))
+  geometry.setIndex(index)
+  return geometry
+}
+
+/** Leaves 3–5 reach zero width at 8 m. A small moving batch avoids sending them for every
+ * plant in every 12 m chunk touched by that circle, both on screen and in the shadow map. */
+function createSideLeaves(field: Field, growth: Growth, alien: Alien) {
+  const shape = createBladeGeometry(BLADE_SEGMENTS, TUFT_LEAVES, 2)
+  const geometry = new InstancedBufferGeometry()
+  geometry.index = shape.index
+  geometry.setAttribute('position', shape.getAttribute('position'))
+  // Buffer one metre of movement so both static arrays can stay on the GPU between steps.
+  const radius = LODS[0].upTo + 1.01
+  const capacity = (Math.ceil((2 * radius) / CELL) + 2) ** 2
+  const roots = new Int32Array(capacity)
+  const attr = (name: string, width: number) => {
+    const attribute = new InstancedBufferAttribute(width === 1 ? new Uint8Array(capacity) : new Float32Array(capacity * width), width, width === 1)
+    attribute.setUsage(DynamicDrawUsage)
+    geometry.setAttribute(name, attribute)
+    return attribute
+  }
+  const base = attr('aBase', 3),
+    form = attr('aShape', 4)
+  const heights = attr('aGrowth', 1),
+    purple = attr('aAlien', 1)
+  geometry.setAttribute('aPushed', new InstancedBufferAttribute(new Uint8Array([1]), 1, false, capacity))
+  const centre = new Vector2(Infinity, Infinity)
+  function update(eye: Vector2) {
+    if (eye.distanceToSquared(centre) > 1) {
+      centre.copy(eye)
+      const right = cellCoord(eye.x + radius),
+        bottom = cellCoord(eye.y + radius)
+      let count = 0
+      for (let z = cellCoord(eye.y - radius); z <= bottom; z++) {
+        for (let x = cellCoord(eye.x - radius); x <= right; x++) {
+          const i = field.cellBlade[z * CELLS + x]
+          if (i < 0 || (field.x[i] - eye.x) ** 2 + (field.z[i] - eye.y) ** 2 > radius * radius) continue
+          roots[count] = i
+          base.setXYZ(count, field.x[i], field.z[i], field.yaw[i])
+          form.setXYZW(count, field.height[i], field.width[i], field.bend[i], field.tint[i])
+          count++
+        }
+      }
+      geometry.instanceCount = count
+      base.needsUpdate = form.needsUpdate = true
+    }
+    let dirty = false
+    for (let j = 0; j < geometry.instanceCount; j++) {
+      const i = roots[j]
+      if (heights.array[j] === growth[i] && purple.array[j] === alien[i]) continue
+      heights.array[j] = growth[i]
+      purple.array[j] = alien[i]
+      dirty = true
+    }
+    if (dirty) heights.needsUpdate = purple.needsUpdate = true
+  }
+  return { geometry, update }
 }
 
 type Chunk = {
@@ -342,8 +611,12 @@ type Chunk = {
   minZ: number
   growthAttr: InstancedBufferAttribute
   alienAttr: InstancedBufferAttribute
-  /** One mesh per detail level. At most one is visible. */
-  lods: Mesh[]
+  pushed: InstancedBufferAttribute
+  leaves: Mesh<InstancedBufferGeometry, ShaderMaterial>
+  lods: InstancedBufferGeometry[]
+  heads: Mesh<InstancedBufferGeometry, ShaderMaterial>
+  headLods: InstancedBufferGeometry[]
+  headIndex: Uint16Array
   /** Blades changed since the GPU last got this chunk's growth and alien bytes. */
   dirtyFrom: number
   dirtyTo: number
@@ -360,7 +633,8 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
   const alienRising: number[] = []
   const alienStanding = new Set<number>()
   let alienCarry = 0
-  // Density texture. R: uncut share of the texel. G, B: direction the mower last crossed it, 0.5 for never.
+  // R is standing grass, GB the last mowing direction and A the original cover.
+  // A - R recovers cut patches from any existing save, including a completely cleared meadow.
   const bladesPerCell = new Uint8Array(DENSITY_CELLS * DENSITY_CELLS)
   const uncutPerCell = new Uint8Array(DENSITY_CELLS * DENSITY_CELLS)
   const densityCellOf = (i: number) => {
@@ -382,7 +656,7 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
     densityData[o] = Math.round(Math.min(1, uncutPerCell[d] / FULL_CELL) * 255)
     densityData[o + 1] = 128
     densityData[o + 2] = 128
-    densityData[o + 3] = 255
+    densityData[o + 3] = Math.round((bladesPerCell[d] / FULL_CELL) * 255)
   }
   const density = new DataTexture(densityData, DENSITY_CELLS, DENSITY_CELLS)
   density.magFilter = LinearFilter
@@ -423,19 +697,47 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
     uNoise: { value: noise },
   }
   const highlight = { value: new Vector3(0, 0, -1) }
-  const uniforms = { ...UniformsUtils.clone(UniformsLib.fog), ...lightUniforms, ...shared }
+  const eye = new Vector2()
+  const uniforms = { ...UniformsUtils.merge([UniformsLib.fog, UniformsLib.lights]), ...lightUniforms, ...shared, uEye: { value: eye } }
 
-  const lodGeometries = LODS.map((lod) => createBladeGeometry(lod.segments))
+  const lodGeometries = LODS.map((lod) => createBladeGeometry(lod.segments, Math.min(2, lod.leaves)))
+  const headGeometries = [createHeadGeometry(true), createHeadGeometry(false)]
   const lodMaterials = LODS.map(
     (lod) =>
       new ShaderMaterial({
         uniforms: { ...uniforms, uHighlight: highlight, uWiden: { value: lod.widen } },
+        lights: true,
         vertexShader: standingVertex,
         fragmentShader: bladeFragment,
         side: DoubleSide,
         fog: true,
-      }),
+      })
   )
+
+  // Only the flower batches need the petal and seed geometry or their shading.
+  const headMaterial = new ShaderMaterial({
+    uniforms: lodMaterials[0].uniforms,
+    defines: { HEAD: 1 },
+    lights: true,
+    vertexShader: standingVertex,
+    fragmentShader: bladeFragment,
+    side: DoubleSide,
+    fog: true,
+  })
+
+  // Only the nearest tufts cast individual shadows. Density handles the rest of the field.
+  const receivers = Array.from({ length: 4 }, () => new Vector4())
+  const view = new Frustum()
+  const viewProjection = new Matrix4()
+  const depth = new ShaderMaterial({
+    defines: { DEPTH_PASS: 1 },
+    colorWrite: false,
+    uniforms: { ...lodMaterials[0].uniforms, uReceivers: { value: receivers } },
+    vertexShader: standingVertex,
+    fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }',
+    side: DoubleSide,
+  })
+  const detailedShadows = !matchMedia('(pointer: coarse)').matches
 
   // Standing blades, one set of meshes per chunk. Empty chunks get none.
   const chunks: Chunk[] = []
@@ -446,6 +748,15 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
     const n = field.chunkStart[k + 1] - start
     if (n === 0) continue
 
+    // Keep a compact subset for the two levels with seed heads. Prefix counts preserve
+    // the same shuffled stalks as their leaves at each level, including partial chunks.
+    const headIndex = new Uint16Array(n + 1)
+    for (let j = 0; j < n; j++) headIndex[j + 1] = headIndex[j] + Number(field.tint[start + j] >= SEED_STALK)
+    const headCount = headIndex[n]
+    const headBase = new InstancedBufferAttribute(new Float32Array(headCount * 3), 3)
+    const headShape = new InstancedBufferAttribute(new Float32Array(headCount * 4), 4)
+    const headGrowth = new InstancedBufferAttribute(new Uint8Array(headCount), 1, true).setUsage(DynamicDrawUsage)
+    const headAlien = new InstancedBufferAttribute(new Uint8Array(headCount), 1, true).setUsage(DynamicDrawUsage)
     const base = new Float32Array(n * 3)
     const shape = new Float32Array(n * 4)
     for (let j = 0; j < n; j++) {
@@ -458,6 +769,12 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
       shape[j * 4 + 2] = field.bend[i]
       shape[j * 4 + 3] = field.tint[i]
       if (growth[i]) chunkStanding[k]++
+      const slot = headIndex[j]
+      if (slot !== headIndex[j + 1]) {
+        headBase.setXYZ(slot, field.x[i], field.z[i], field.yaw[i])
+        headShape.setXYZW(slot, field.height[i], field.width[i], field.bend[i], field.tint[i])
+        headGrowth.array[slot] = growth[i]
+      }
     }
     const baseAttr = new InstancedBufferAttribute(base, 3)
     const shapeAttr = new InstancedBufferAttribute(shape, 4)
@@ -471,22 +788,36 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
     const minZ = Math.floor(k / CHUNKS) * CHUNK - MAP_HALF
     const bounds = new Sphere(new Vector3(minX + CHUNK / 2, 0.8, minZ + CHUNK / 2), CHUNK * Math.SQRT1_2 + 1.6)
 
-    const lods = LODS.map((lod, l) => {
+    const margin = MAX_LEAN + 0.23
+    const box = new Box3(new Vector3(minX - margin, -0.1, minZ - margin), new Vector3(minX + CHUNK + margin, 3.4, minZ + CHUNK + margin))
+    const pushed = new InstancedBufferAttribute(new Uint8Array(1), 1, false, n)
+    const batch = (template: BufferGeometry, level: number, heads: boolean) => {
       const geometry = new InstancedBufferGeometry()
-      geometry.index = lodGeometries[l].index
-      geometry.setAttribute('position', lodGeometries[l].getAttribute('position'))
-      geometry.setAttribute('aBase', baseAttr)
-      geometry.setAttribute('aShape', shapeAttr)
-      geometry.setAttribute('aGrowth', growthAttr)
-      geometry.setAttribute('aAlien', alienAttr)
-      geometry.instanceCount = Math.ceil(n * lod.share)
+      geometry.index = template.index
+      geometry.setAttribute('position', template.getAttribute('position'))
+      geometry.setAttribute('aBase', heads ? headBase : baseAttr)
+      geometry.setAttribute('aShape', heads ? headShape : shapeAttr)
+      geometry.setAttribute('aGrowth', heads ? headGrowth : growthAttr)
+      geometry.setAttribute('aAlien', heads ? headAlien : alienAttr)
+      geometry.setAttribute('aPushed', pushed)
+      const count = Math.ceil(n * LODS[level].share)
+      geometry.instanceCount = heads ? headIndex[count] : count
       geometry.boundingSphere = bounds
-      const mesh = new Mesh(geometry, lodMaterials[l])
+      return geometry
+    }
+    const lods = lodGeometries.map((g, l) => batch(g, l, false))
+    const headLods = headGeometries.map((g, l) => batch(g, l, true))
+    const leaves = new Mesh(lods[0], lodMaterials[0])
+    const heads = new Mesh(headLods[0], headMaterial)
+    for (const mesh of [leaves, heads]) {
+      mesh.intersectsFrustum = (frustum) => frustum.intersectsBox(box)
+      mesh.receiveShadow = true
+      mesh.customDepthMaterial = depth
       mesh.matrixAutoUpdate = false
       mesh.visible = false
-      return mesh
-    })
-    const chunk: Chunk = { k, start, minX, minZ, growthAttr, alienAttr, lods, dirtyFrom: Infinity, dirtyTo: -1 }
+      meshes.push(mesh)
+    }
+    const chunk: Chunk = { k, start, minX, minZ, growthAttr, alienAttr, pushed, leaves, lods, heads, headLods, headIndex, dirtyFrom: Infinity, dirtyTo: -1 }
     // A chunk out of view uploads nothing, so its changes pile up as one range until it's drawn again.
     growthAttr.onUpload(() => {
       chunk.dirtyFrom = Infinity
@@ -494,8 +825,16 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
     })
     chunks.push(chunk)
     chunkAt[k] = chunk
-    meshes.push(...lods)
   }
+  const sideLeaves = createSideLeaves(field, growth, alien)
+  const fringe = new Mesh(sideLeaves.geometry, lodMaterials[0])
+  fringe.receiveShadow = true
+  fringe.castShadow = detailedShadows
+  fringe.customDepthMaterial = depth
+  fringe.matrixAutoUpdate = false
+  fringe.frustumCulled = false
+  meshes.push(fringe)
+
   const chunkOf = (i: number) => {
     const c = field.cellOf[i]
     const k = Math.floor(c / CELLS / CELLS_PER_CHUNK) * CHUNKS + Math.floor((c % CELLS) / CELLS_PER_CHUNK)
@@ -506,6 +845,14 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
   const touch = (i: number) => {
     const chunk = chunkOf(i)
     const local = i - chunk.start
+    const slot = chunk.headIndex[local]
+    if (slot !== chunk.headIndex[local + 1]) {
+      // Both head levels share these compact attributes. The GPU picks up the changes on draw.
+      const { aGrowth, aAlien } = chunk.headLods[0].attributes
+      aGrowth.array[slot] = growth[i]
+      aAlien.array[slot] = alien[i]
+      aGrowth.needsUpdate = aAlien.needsUpdate = true
+    }
     chunk.dirtyFrom = Math.min(chunk.dirtyFrom, local)
     chunk.dirtyTo = Math.max(chunk.dirtyTo, local)
     return chunk
@@ -582,18 +929,20 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
     clippingGeometry,
     new ShaderMaterial({
       uniforms,
+      lights: true,
       vertexShader: clippingVertex,
       fragmentShader: bladeFragment,
       side: DoubleSide,
       fog: true,
-    }),
+    })
   )
+  clippings.receiveShadow = true
   clippings.matrixAutoUpdate = false
   clippings.visible = false
   let lastDrop = -Infinity
 
   return {
-    /** Every chunk's detail levels. Add them all to the scene; update() shows the right one. */
+    /** Add both batches per chunk to the scene. update() selects the detail level. */
     meshes,
     clippings,
     /** Uniforms the ground shader shares: density texture, its mapping, noise and time. */
@@ -610,13 +959,26 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
       return standingTotal
     },
     /** Call once per frame before rendering. */
-    update(time: number, camera: Vec2) {
+    update(time: number, viewer: Camera) {
+      const camera = viewer.position
+      if (detailedShadows) {
+        view.setFromProjectionMatrix(viewProjection.multiplyMatrices(viewer.projectionMatrix, viewer.matrixWorldInverse))
+        for (let i = 0; i < receivers.length; i++) {
+          const { normal, constant } = view.planes[i]
+          // Project toward the lowest ground in the near shadow map. Leave room for filter taps.
+          const slope = Math.max(0, -normal.dot(SUN_DIR) / SUN_DIR.y)
+          receivers[i].set(normal.x, Math.max(0, normal.y + slope), normal.z, constant + 1.6 * slope + 0.36)
+        }
+      }
+      eye.set(camera.x, camera.z)
       shared.uTime.value = time
       if (time - grownAt >= GROW_TICK) {
         grow(Math.min(1, time - grownAt))
         turnAlien(Math.min(1, time - grownAt))
         grownAt = time
       }
+
+      sideLeaves.update(eye)
 
       for (const chunk of chunks) {
         const dx = Math.max(chunk.minX - camera.x, 0, camera.x - chunk.minX - CHUNK)
@@ -626,7 +988,30 @@ export function createGrass(field: Field, growth: Growth, noise: Texture, onDens
         while (d >= LODS[lod].upTo) lod++
         // Far detail levels hide stubs, so a fully cut chunk has nothing to draw there.
         if (chunkStanding[chunk.k] === 0 && lod > 0) lod = -1
-        for (let l = 0; l < chunk.lods.length; l++) chunk.lods[l].visible = l === lod
+        const { leaves, heads, pushed } = chunk
+        leaves.visible = lod >= 0
+        heads.visible = lod >= 0 && lod < chunk.headLods.length && d < 19 && chunk.headLods[lod].instanceCount > 0
+        if (leaves.visible) {
+          leaves.geometry = chunk.lods[lod]
+          if (heads.visible) heads.geometry = chunk.headLods[lod]
+          leaves.material = lodMaterials[lod]
+          leaves.castShadow = heads.castShadow = lod === 0 && detailedShadows
+          // The wind always runs. Only chunks touching a moving body need all seven distance tests.
+          let active = 0
+          for (let p = 0; p < pushers.length; p += 4) {
+            const x = pushers[p] - chunk.minX,
+              z = pushers[p + 1] - chunk.minZ,
+              radius = pushers[p + 2]
+            if (x >= -radius && x <= CHUNK + radius && z >= -radius && z <= CHUNK + radius) {
+              active = 1
+              break
+            }
+          }
+          if (pushed.array[0] !== active) {
+            pushed.array[0] = active
+            pushed.needsUpdate = true
+          }
+        }
 
         if (chunk.dirtyTo >= chunk.dirtyFrom) {
           for (const attr of [chunk.growthAttr, chunk.alienAttr]) {
