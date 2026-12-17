@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <title>Grass Cutter</title>
+    <title>Grass Clipper</title>
+    <link rel="preload" href="/fonts/fraunces-latin-900-italic.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/src/loading.css" />
     <style>
       body { margin: 0; background: #c4d5e3; font-family: ui-rounded, 'SF Pro Rounded', system-ui, sans-serif; }
     </style>
@@ -13,7 +15,15 @@
   </head>
   <body>
     <div id="app"></div>
-    <div id="loading">Growing the meadow</div>
+    <section id="loading" aria-label="Loading Grass Clipper">
+      <img src="/harvest.svg" alt="" fetchpriority="high" />
+      <h1>Grass Clipper</h1>
+      <div class="loading-status">
+        <label for="load-progress">Growing the meadow</label>
+        <span aria-hidden="true">0%</span>
+        <progress id="load-progress" max="100" value="0"></progress>
+      </div>
+    </section>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -30,12 +30,23 @@ import woodUrl from './assets/rough_wood_Diffuse.webp'
 import woodNormalUrl from './assets/rough_wood_nor_gl.webp'
 
 /** Texture data is local, including the transcoder Three ships for compressed foliage and hide. */
-export async function loadAssets(renderer: WebGLRenderer) {
+export async function loadAssets(renderer: WebGLRenderer, onProgress: (fraction: number) => void) {
   const basis = new KTX2Loader().setWorkerLimit(2).detectSupport(renderer)
   const models = new GLTFLoader().setKTX2Loader(basis).setMeshoptDecoder(MeshoptDecoder)
   const textures = new TextureLoader()
+  // All jobs start together. Count a model only after its embedded textures are decoded.
+  let total = 0
+  let completed = 0
+  async function track<T>(job: Promise<T>) {
+    total++
+    const result = await job
+    onProgress(++completed / total)
+    return result
+  }
+  const texture = (url: string) => track(textures.loadAsync(url))
+  const model = (url: string) => track(models.loadAsync(url))
   const tile = async (url: string, normal = false) => {
-    const map = await textures.loadAsync(url)
+    const map = await texture(url)
     map.wrapS = map.wrapT = RepeatWrapping
     map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy())
     if (!normal) map.colorSpace = SRGBColorSpace
@@ -68,8 +79,8 @@ export async function loadAssets(renderer: WebGLRenderer) {
       forestDetail,
       tractor,
     ] = await Promise.all([
-      textures.loadAsync(dayUrl),
-      textures.loadAsync(duskUrl),
+      texture(dayUrl),
+      texture(duskUrl),
       tile(grassUrl),
       tile(grassNormalUrl, true),
       tile(pathUrl),
@@ -79,21 +90,21 @@ export async function loadAssets(renderer: WebGLRenderer) {
       tile(thatchUrl),
       tile(woodUrl),
       tile(woodNormalUrl, true),
-      models.loadAsync(cowUrl),
-      models.loadAsync(farmerUrl),
-      models.loadAsync(beechUrl),
-      models.loadAsync(birchUrl),
-      models.loadAsync(spruceUrl),
-      models.loadAsync(hazelUrl),
-      models.loadAsync(rockUrl),
-      textures.loadAsync(ridgeUrl),
-      textures.loadAsync(forestUrl),
-      models.loadAsync(aspenUrl),
+      model(cowUrl),
+      model(farmerUrl),
+      model(beechUrl),
+      model(birchUrl),
+      model(spruceUrl),
+      model(hazelUrl),
+      model(rockUrl),
+      texture(ridgeUrl),
+      texture(forestUrl),
+      model(aspenUrl),
       tile(metalUrl, true),
-      textures.loadAsync(forestDetailUrl),
-      models.loadAsync(tractorUrl),
-      loadFinishes(textures),
-      loadWorkwear(textures),
+      texture(forestDetailUrl),
+      model(tractorUrl),
+      track(loadFinishes(textures)),
+      track(loadWorkwear(textures)),
     ])
     finishTractor(tractor.scene, path, thatch)
     ash.copy(wood)

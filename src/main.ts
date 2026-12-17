@@ -91,15 +91,28 @@ function claimTab() {
   })
 }
 
+const loading = document.querySelector<HTMLElement>('#loading')!
+const progressBar = loading.querySelector('progress')!
+const percentage = loading.querySelector('span')!
+function setLoadingProgress(value: number) {
+  progressBar.value = value
+  percentage.textContent = `${value}%`
+}
+
 const ownsTab = await claimTab()
-const resources = import('./assets').then(({ loadAssets }) => loadAssets(renderer))
+const resources = import('./assets').then(({ loadAssets }) => loadAssets(renderer, (fraction) => setLoadingProgress(5 + Math.round(fraction * 85))))
 const field = createField()
+setLoadingProgress(5)
 // Restore progress before building the grass: it reads the blades once to set itself up.
 const [saved, assets] = await Promise.all([ownsTab ? loadSave(field.cellBlade) : null, resources]).catch((error: unknown) => {
-  const loading = document.getElementById('loading')
-  if (loading) loading.textContent = "The meadow couldn't load. Reload to try again."
+  const message = loading.querySelector('label')!
+  message.setAttribute('role', 'alert')
+  message.textContent = "The meadow couldn't load. Reload to try again."
+  progressBar.hidden = percentage.hidden = true
   throw error
 })
+// Let the poster paint before the synchronous scene setup and first GPU draw.
+await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))
 const growth = saved?.growth ?? new Uint8Array(BLADE_COUNT).fill(255)
 const holdings: Holdings = { coins: saved?.coins ?? 0, tier: saved?.tier ?? 0, robots: saved?.robots ?? [] }
 let earned = saved?.earned ?? 0
@@ -936,7 +949,10 @@ function renderFrame(now: number) {
 
 // Finish the first scene draw before the start menu accepts input.
 renderFrame(performance.now())
-document.querySelector('#loading')?.remove()
+setLoadingProgress(100)
+loading.style.pointerEvents = 'none'
+if (matchMedia('(prefers-reduced-motion: reduce)').matches) loading.remove()
+else loading.animate({ opacity: [1, 0] }, 220).onfinish = () => loading.remove()
 renderer.setAnimationLoop(renderFrame)
 
 // Handles for poking at the game from the console during development.

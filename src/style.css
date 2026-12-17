@@ -658,14 +658,3 @@ kbd {
     bottom: calc(max(18px, env(safe-area-inset-bottom)) + 120px);
   }
 }
-
-#loading {
-  position: fixed;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  font-size: 22px;
-  font-weight: 700;
-  background: #c4d5e3;
-  color: #31452a;
-}

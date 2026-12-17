@@ -122,7 +122,7 @@ export function drawCertificate(info: CertificateInfo) {
 
   ctx.fillStyle = INK
   ctx.font = `600 32px ${SERIF}`
-  ctx.fillText('G R A S S   C U T T E R', cx, 205)
+  ctx.fillText('G R A S S   C L I P P E R', cx, 205)
   ctx.font = `400 104px ${SERIF}`
   ctx.fillText('Certificate of Completion', cx, 335)
 
@@ -184,7 +184,7 @@ export function downloadCertificate(info: CertificateInfo) {
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = 'grass-cutter-certificate.png'
+    link.download = 'grass-clipper-certificate.png'
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }, 'image/png')

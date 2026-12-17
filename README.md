@@ -1,4 +1,4 @@
-# Grass Cutter
+# Grass Clipper
 
 A first-person browser game. A huge meadow of waist-high grass, a nail clipper and a farmer who would love to sell you something better. Clearing it takes about three hours.
 

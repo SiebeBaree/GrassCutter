@@ -1,0 +1,111 @@
+@font-face {
+  font-family: Fraunces;
+  src: url('/fonts/fraunces-latin-900-italic.woff2') format('woff2');
+  font-style: italic;
+  font-weight: 900;
+  font-display: swap;
+}
+
+#loading {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  overflow: hidden;
+  color: #fff3c9;
+  background: linear-gradient(#f3da9e 50%, #162f24 50%);
+}
+
+#loading img {
+  position: absolute;
+  top: 50%;
+  width: 100%;
+  height: min(100%, 70vw);
+  transform: translateY(-50%);
+}
+
+#loading h1 {
+  position: absolute;
+  inset: 7% 0 auto;
+  margin: 0;
+  color: #193e2a;
+  text-align: center;
+  font: italic 900 min(10.1vw, 18vh)/1 Fraunces, Georgia, serif;
+  letter-spacing: -0.06em;
+  word-spacing: 0.045em;
+  text-shadow: 0 0.035em #fff1be;
+}
+
+.loading-status {
+  position: absolute;
+  bottom: max(6%, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 0.55em;
+  width: min(82%, max(48%, 360px));
+  font: 700 clamp(14px, min(1.87vw, 3.3vh), 26px)/1.2 system-ui, sans-serif;
+}
+
+.loading-status span {
+  font: 500 1em/1 ui-monospace, monospace;
+}
+
+#load-progress {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: clamp(3px, 0.34vw, 6px);
+  appearance: none;
+  border: none;
+  background: #637348;
+}
+
+#load-progress::-webkit-progress-bar {
+  background: #637348;
+}
+
+#load-progress::-webkit-progress-value {
+  background: #f5c34a;
+}
+
+#load-progress::-moz-progress-bar {
+  background: #f5c34a;
+}
+
+@media (min-aspect-ratio: 19/10) {
+  #loading h1 {
+    font-size: 16vh;
+  }
+
+  .loading-status {
+    bottom: max(5%, env(safe-area-inset-bottom));
+  }
+}
+
+@media (orientation: portrait) {
+  #loading h1 {
+    top: 13%;
+    font-size: 13vw;
+  }
+
+  #loading img {
+    height: 75%;
+    top: 54%;
+  }
+
+  .loading-status {
+    bottom: max(9%, env(safe-area-inset-bottom));
+    font-size: clamp(16px, 3vw, 22px);
+  }
+}
+
+@media (max-aspect-ratio: 3/4) {
+  #loading h1 {
+    top: 10%;
+    width: 90%;
+    margin-inline: auto;
+    font-size: min(22vw, 13vh);
+    line-height: 0.88;
+  }
+}

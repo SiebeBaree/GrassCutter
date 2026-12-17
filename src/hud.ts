@@ -124,7 +124,7 @@ export function createHud(root: HTMLElement, handlers: Handlers, touch: boolean)
 
   // Menu.
   const menu = el('div', 'menu')
-  const title = el('h1', 'menu-title', 'Grass Cutter')
+  const title = el('h1', 'menu-title', 'Grass Clipper')
   const detail = el('p', 'menu-detail')
   const start = el('button', 'menu-start')
 
@@ -349,12 +349,12 @@ export function createHud(root: HTMLElement, handlers: Handlers, touch: boolean)
       resetForm.hidden = true
       resetInput.value = ''
       resetConfirm.disabled = true
-      title.textContent = { welcome: '', continue: 'Grass Cutter', paused: 'Paused', away: 'Still there?', finished: 'Meadow cleared', busy: 'Already open' }[kind]
+      title.textContent = { welcome: '', continue: 'Grass Clipper', paused: 'Paused', away: 'Still there?', finished: 'Meadow cleared', busy: 'Already open' }[kind]
       detail.textContent =
         kind === 'welcome'
           ? ''
           : kind === 'busy'
-            ? 'Grass Cutter is running in another tab. Close it, then reload this one.'
+            ? 'Grass Clipper is running in another tab. Close it, then reload this one.'
             : kind === 'finished'
               ? `Every blade, in ${formatDuration(progress.minutes)}`
               : kind === 'away'
