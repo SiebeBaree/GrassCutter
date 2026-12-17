@@ -586,9 +586,13 @@ hud.update(holdings.coins, cutShare(), holdings.tier, tool)
 hud.showMenu(!ownsTab ? 'busy' : !hasSave ? 'welcome' : finishedAt !== null ? 'finished' : 'continue', progress())
 equip(tool)
 if (finishedAt !== null) sign.showFinished(formatDuration(minutesPlayed()))
-document.querySelector('#loading')?.remove()
 
-document.addEventListener('pointerlockchange', () => setPlaying(document.pointerLockElement === renderer.domElement))
+let firstLockedMove = false
+document.addEventListener('pointerlockchange', () => {
+  const locked = document.pointerLockElement === renderer.domElement
+  firstLockedMove = locked
+  setPlaying(locked)
+})
 // Pointer lock can be refused, for instance right after leaving it. Fall back to the menu.
 document.addEventListener('pointerlockerror', () => {
   if (!playing && !hud.shopOpen) hud.showMenu(pausedMenu(), progress())
@@ -622,6 +626,11 @@ const touchControls = touchMode
 
 document.addEventListener('mousemove', (e) => {
   if (!playing || touchMode) return
+  // Some browsers report a large jump on lock. Later deltas can be real, coalesced swipes.
+  if (firstLockedMove) {
+    firstLockedMove = false
+    if (Math.abs(e.movementX) > 300 || Math.abs(e.movementY) > 300) return
+  }
   look(e.movementX, e.movementY)
 })
 
@@ -780,7 +789,7 @@ let measuredFrames = 0
 let measuredMs = 0
 let wasPlaying = false
 
-renderer.setAnimationLoop((now) => {
+function renderFrame(now: number) {
   const frameMs = 1000 / (playing ? MAX_FPS : MENU_FPS)
   // Carry fractional refresh intervals across frames. Reset after a pause instead of trying to catch up.
   if (playing === wasPlaying && now + 1 < nextFrame) return
@@ -923,7 +932,12 @@ renderer.setAnimationLoop((now) => {
   const machine = id === 'mower' ? mower.body : id === 'rider' ? rider.body : id === 'trimmer' ? trimmer.top : null
   lens.render(world, camera, machine ? null : viewmodel, machine ?? viewmodel.holder)
   workMs += (performance.now() - workStart - workMs) * 0.05
-})
+}
+
+// Finish the first scene draw before the start menu accepts input.
+renderFrame(performance.now())
+document.querySelector('#loading')?.remove()
+renderer.setAnimationLoop(renderFrame)
 
 // Handles for poking at the game from the console during development.
 if (import.meta.env.DEV) {

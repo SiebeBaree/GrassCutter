@@ -106,8 +106,6 @@ export function createPlayer(start: PlayerState) {
       stick.z = 0
     },
     look(dx: number, dy: number) {
-      // Some browsers report huge jumps right after pointer lock; ignore them.
-      if (Math.abs(dx) > 300 || Math.abs(dy) > 300) return
       state.yaw = (state.yaw - dx * SENSITIVITY) % (Math.PI * 2)
       state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch - dy * SENSITIVITY))
     },

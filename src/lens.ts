@@ -7,7 +7,7 @@ import {
   Vector2,
   Matrix4,
   WebGLRenderTarget,
-  type PerspectiveCamera,
+  PerspectiveCamera,
   type DirectionalLight,
   type Scene,
   type Object3D,
@@ -30,6 +30,7 @@ export function createLens(renderer: WebGLRenderer) {
         minFilter: LinearMipmapLinearFilter,
       })
     : null
+  let prepared = false
   const temporal = film ? createTemporal(renderer, film) : null
   const uniforms = {
     image: { value: film?.texture },
@@ -181,6 +182,18 @@ export function createLens(renderer: WebGLRenderer) {
         uniforms.planes.value.set(camera.near, camera.far)
         if (hand) uniforms.handPlanes.value.set(hand.camera.near, hand.camera.far)
         else uniforms.handPlanes.value.set(0, 0)
+        if (!prepared) {
+          // A first draw also uploads textures and vertex buffers that shader compilation alone misses.
+          // Fit the whole meadow in the frustum, including the shop behind returning players.
+          const overview = new PerspectiveCamera(90, 1, 1, 1000)
+          overview.position.y = 500
+          overview.rotation.x = -Math.PI / 2
+          film.viewport.set(0, 0, 8, 8)
+          renderer.setRenderTarget(film)
+          renderer.render(world.scene, overview)
+          film.viewport.set(0, 0, film.width, film.height)
+          prepared = true
+        }
         // Both views share the same film. Build the depth and bloom inputs only once.
         film.texture.generateMipmaps = !hand
         film.resolveDepthBuffer = !hand
